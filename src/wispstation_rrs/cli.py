@@ -1,4 +1,4 @@
-"""Command line: ``wisp-rrs process``, ``edmax``, ``overpasses`` and ``plot``."""
+"""Command line: ``wisp-rrs process``, ``edmax``, ``meteo``, ``overpasses`` and ``plot``."""
 from __future__ import annotations
 
 import argparse
@@ -108,6 +108,17 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--quiet", action="store_true", help="no progress bar")
     _station_arguments(p)
 
+    p = sub.add_parser("meteo", help="download relative humidity and air pressure for the days of L1 files")
+    p.add_argument("l1", nargs="+", help="L1 folder(s) or file(s)")
+    p.add_argument("-o", "--out", default="meteo.csv", help="CSV file to write (default: %(default)s)")
+    p.add_argument("--source", choices=["alplakes", "open-meteo"], default="alplakes",
+                   help="alplakes: MeteoSwiss COSMO and ICON from an Alplakes server that serves them (the source of "
+                        "the paper). open-meteo: public reanalysis for any station. Default %(default)s")
+    p.add_argument("--api-url", help="address of the Alplakes server (default: the variable ALPLAKES_API_URL, then "
+                                     "the public server, which does not serve the MeteoSwiss data)")
+    p.add_argument("--quiet", action="store_true", help="no progress bar")
+    _station_arguments(p)
+
     p = sub.add_parser("overpasses", help="list the overpass times of product names or a times CSV")
     p.add_argument("products", nargs="*", help="product names, a text file or a folder")
     p.add_argument("--times", help="CSV file of overpass times")
@@ -153,6 +164,17 @@ def _run_edmax(a, parser) -> int:
     return 0
 
 
+def _run_meteo(a, parser) -> int:
+    from .io.meteo_download import meteo_table, write_meteo_csv
+
+    table, notes = meteo_table(_l1(a), station=_station(a, parser), source=a.source, api_url=a.api_url,
+                               progress=not a.quiet)
+    write_meteo_csv(table, a.out, notes)
+    print(f"{len(table)} hourly rows of {table['station'].nunique()} stations from {a.source}")
+    print(f"Output: {a.out}")
+    return 0
+
+
 def _run_overpasses(a, parser) -> int:
     from .batch import load_overpasses
     from .table import write_csv
@@ -176,7 +198,8 @@ def _run_plot(a, parser) -> int:
     return 0
 
 
-_COMMANDS = {"process": _run_process, "edmax": _run_edmax, "overpasses": _run_overpasses, "plot": _run_plot}
+_COMMANDS = {"process": _run_process, "edmax": _run_edmax, "meteo": _run_meteo, "overpasses": _run_overpasses,
+             "plot": _run_plot}
 
 
 def _show_warning(message, category, filename, lineno, file=None, line=None) -> None:
