@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,8 +7,10 @@ name = "wispstation-rrs"
 version = "0.1.0"
 description = "Remote sensing reflectance and quality criteria from WISPstation L1 data with the 3C model"
 readme = "README.md"
-requires-python = ">=3.10"
-license = { text = "GPL-3.0-or-later" }
+# jax and jaxlib below 0.5 are published for Python 3.10 to 3.13
+requires-python = ">=3.10,<3.14"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE", "src/wispstation_rrs/threec/*/NOTICE.txt"]
 authors = [{ name = "Mortimer Werther" }]
 dependencies = [
     "numpy>=1.24",
