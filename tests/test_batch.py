@@ -1,5 +1,7 @@
 """Tests of the batch processing, the output tables, the plots and the command line."""
 import json
+import subprocess
+import sys
 import shutil
 from pathlib import Path
 
@@ -10,6 +12,7 @@ import pytest
 import wispstation_rrs.batch as batch
 from wispstation_rrs.batch import Settings, load_overpasses, process
 from wispstation_rrs.cli import main
+from wispstation_rrs import plots
 from wispstation_rrs.plots import plot_folder
 from wispstation_rrs.table import read_table
 from wispstation_rrs.threec.base import failed_result
@@ -127,6 +130,49 @@ def test_plot_folder(run):
     shutil.rmtree(out / "plots")
     files = plot_folder(out)
     assert len(files) == 4 and all(f.is_file() for f in files)
+
+
+def test_plots_leave_the_plotting_backend_alone():
+    """A notebook that imports the package keeps its own backend: pyplot is not loaded."""
+    code = "import sys, wispstation_rrs.plots; sys.exit('matplotlib.pyplot' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+def test_plot_text_of_an_overpass_without_platform():
+    """The platform of a times CSV may be empty: read back from the summary table it is NaN."""
+    o = pd.Series({"station": "GFN", "overpass_time_utc": pd.Timestamp("2022-06-18 10:25:59", tz="UTC"),
+                   "platform": np.nan})
+    assert plots._file_tag(o) == "GFN_20220618T1025"
+    assert plots._overpass_words(o["platform"], "12:25 local time") == "Overpass at 12:25 local time"
+    o["platform"] = "S2B"
+    assert plots._file_tag(o) == "GFN_20220618T1025_S2B"
+    assert plots._overpass_words(o["platform"], "12:25 local time") == "Sentinel-2B overpass at 12:25 local time"
+    o["platform"] = "drone flight 3"
+    assert plots._file_tag(o) == "GFN_20220618T1025_drone_flight_3"
+
+
+def test_plot_local_time_of_the_overpass():
+    """The UTC offset is that of the measurement nearest the overpass, not of the first of the run."""
+    times = pd.to_datetime(["2022-03-20 11:00", "2022-06-18 22:00"], utc=True)
+    m = pd.DataFrame({"time_utc": times, "time_local": [t.tz_convert("Europe/Zurich").isoformat() for t in times]})
+    overpass = pd.Timestamp("2022-06-18 22:30", tz="UTC")
+    local = overpass.tz_convert(plots._offset_near(m, overpass))
+    assert local.isoformat() == "2022-06-19T00:30:00+02:00"
+
+
+def test_plots_follow_the_run_settings(run):
+    s = plots._plot_settings(Settings(window_min=10, illum_window_min=30, mape_max=25))
+    assert (s.window_min, s.illum_window_min, s.mape_max) == (10.0, 30.0, 25.0)
+    out, tables = run
+    o = tables["summary"].iloc[0]
+    m = tables["measurements"]
+    day = m[m["date_local"].astype(str) == "2025-07-10"]
+    daily_row = tables["daily"].iloc[0]
+    file = plots.plot_illumination(day, daily_row, o, s, out / "wide_window.png")
+    assert file.is_file()
+    file.unlink()
+    with pytest.raises(FileNotFoundError, match="not an output folder"):
+        plot_folder(out / "plots")
 
 
 def test_without_overpasses(l1, tmp_path, monkeypatch):
