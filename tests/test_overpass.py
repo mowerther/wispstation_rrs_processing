@@ -19,16 +19,28 @@ def test_sentinel2_names():
     assert o.platform == "S2C" and o.time_utc == pd.Timestamp("2025-05-28 10:26:21", tz="UTC")
 
 
+def test_sentinel2_name_that_ends_at_a_field():
+    """The fields after the sensing time are optional, and a name may end at any of them."""
+    o = parse_product_name("S2A_MSIL1C_20250710T100051_N0511_R122_T32TQN")
+    assert o.tile == "T32TQN" and o.time_utc == pd.Timestamp("2025-07-10 10:00:51", tz="UTC")
+    assert parse_product_name("S2A_MSIL1C_20250710T100051_T32TQN").tile == "T32TQN"
+    assert parse_product_name("S2A_MSIL1C_20250710T100051_N0511_R122").tile is None
+    assert parse_product_name("S2A_MSIL1C_20250710T100051").tile is None
+
+
 def test_sentinel3_names():
-    o = parse_product_name("S3B_OL_1_EFR____20220618T095512_20220618T095812_20220619T143005_0179_067_250_2160_PS2_O_NT_002.SEN3")
+    o = parse_product_name("S3B_OL_1_EFR____20220618T095512_20220618T095812_20220619T143005_0179_067_250_2160_"
+                           "PS2_O_NT_002.SEN3")
     assert o.platform == "S3B" and o.sensor == "OLCI" and o.mission == "Sentinel-3"
     assert o.time_utc == pd.Timestamp("2022-06-18 09:56:42", tz="UTC")
-    o = parse_product_name("S3A_OL_2_WFR____20250710T093001_20250710T093301_20250711T171022_0179_127_307_2340_MAR_O_NT_003")
+    o = parse_product_name("S3A_OL_2_WFR____20250710T093001_20250710T093301_20250711T171022_0179_127_307_2340_"
+                           "MAR_O_NT_003")
     assert o.time_utc == pd.Timestamp("2025-07-10 09:31:31", tz="UTC")
 
 
 def test_bad_names():
-    for name in ("S2B_MSIL1B_20220618T102559", "LC08_L1TP_194027_20220618", "S3A_SL_1_RBT____20220618T095512_20220618T095812_"):
+    for name in ("S2B_MSIL1B_20220618T102559", "LC08_L1TP_194027_20220618",
+                 "S3A_SL_1_RBT____20220618T095512_20220618T095812_"):
         with pytest.raises(ValueError):
             parse_product_name(name)
 
@@ -82,7 +94,8 @@ def test_station_of_products_and_times(tmp_path):
         "S2B_MSIL1C_20220618T102559_N0510_R108_T32TMT_20240628T075737.SAFE\n"
         "S2B_MSIL1C_20220618T102559_N0510_R108_T31TGM_20240628T075737.SAFE\n"
         "S2A_MSIL1C_20220618T100051_N0511_R122_T32TQN_20220618T104327\n"
-        "S3A_OL_1_EFR____20220618T095512_20220618T095812_20220619T143005_0179_067_250_2160_PS2_O_NT_002 GFN  # one station\n")
+        "S3A_OL_1_EFR____20220618T095512_20220618T095812_20220619T143005_0179_067_250_2160_PS2_O_NT_002 GFN"
+        "  # one station\n")
     ov = unique_overpasses(read_products(names))
     assert list(ov["tile"]) == ["", "T32TQN", "T31TGM;T32TMT"]
     assert list(ov["station"]) == ["GFN", "", ""]

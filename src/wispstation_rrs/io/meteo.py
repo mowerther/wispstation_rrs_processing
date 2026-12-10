@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from ..stations import barometric_pressure_hpa, get_station
+from ..stations import barometric_pressure_hpa, station_of
 
 VALUE_COLUMNS = ["rh_percent", "pressure_hpa", "water_temperature_c"]
 
@@ -29,16 +29,6 @@ def read_meteo_csv(path) -> pd.DataFrame:
     return df.sort_values("time_utc", kind="stable").reset_index(drop=True)
 
 
-def _station_info(spectra):
-    st = spectra.attrs.get("station_info") if spectra.attrs else None
-    if st is not None:
-        return st
-    try:
-        return get_station(spectra.station)
-    except KeyError:
-        return None
-
-
 def meteo_for(spectra, table: pd.DataFrame | None = None, rh: float = 60.0, water_temp: float = 20.0,
               pressure: float | None = None, tolerance_min: float = 90) -> pd.DataFrame:
     """Meteo values for every measurement of ``spectra``.
@@ -51,7 +41,7 @@ def meteo_for(spectra, table: pd.DataFrame | None = None, rh: float = 60.0, wate
     ``meteo_source`` is ``"default"`` when no row was found.
     """
     if pressure is None:
-        st = _station_info(spectra)
+        st = station_of(spectra, missing_ok=True)
         altitude = st.altitude_m if st is not None and np.isfinite(st.altitude_m) else 0.0
         pressure = barometric_pressure_hpa(altitude)
     defaults = {"rh_percent": float(rh), "pressure_hpa": float(pressure), "water_temperature_c": float(water_temp)}

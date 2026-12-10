@@ -91,6 +91,11 @@ class O25PitarchModel:
 
     def fit(self, wavelength, ed, ls, lu, sza, vza=None, raa=None, rh=None, pressure=None,
             water_temp=None) -> ThreeCResult:
+        """Fit one measurement: spectra on ``wavelength``, angles in degrees, ``rh`` in %, ``pressure`` in hPa.
+
+        Raises ValueError for spectra that are not finite, Ed of zero or less, or a missing angle,
+        ``rh`` or ``pressure``.
+        """
         ed_i, ls_i, lu_i = to_model_grid(wavelength, self.wl, ed, ls, lu)
         if not all(np.all(np.isfinite(v)) for v in (ed_i, ls_i, lu_i)):
             raise ValueError("Lu, Ls or Ed contains non-finite values in 350-900 nm")

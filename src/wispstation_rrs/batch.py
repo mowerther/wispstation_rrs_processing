@@ -1,12 +1,13 @@
 """Batch processing of WISPstation L1 files to quality-filtered Rrs.
 
 :func:`process` reads every L1 file of a folder, fits the 3C model to each measurement in a pool
-of worker processes (with a progress bar), computes QWIP, the illumination check and the band
-Rrs of the satellite sensors, pairs the measurements with the satellite overpasses and writes
-the output tables, the run settings and the plots.
+of worker processes (with a progress bar), computes QWIP, the illumination criterion and the
+band Rrs of the satellite sensors, pairs the measurements with the satellite overpasses and
+writes the output tables, the run settings and the plots. :func:`edmax_table` computes the EdMax
+of the illumination criterion from L1 files without any 3C fit.
 
-The 3C results of each station and day are kept in ``<out>/cache``. A second run with the same
-inputs and 3C settings takes them from there, so an interrupted run continues with the days
+The 3C results of each station and day are kept in ``<out>/cache/<threec>``. A second run with the
+same inputs and 3C settings takes them from there, so an interrupted run continues with the fits
 that were not finished.
 """
 from __future__ import annotations
@@ -14,8 +15,12 @@ from __future__ import annotations
 import hashlib
 import json
 import multiprocessing as mp
+import warnings
+import zipfile
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
-from dataclasses import asdict, dataclass, field
+from concurrent.futures.process import BrokenProcessPool
+from dataclasses import asdict
+from importlib import metadata
 from pathlib import Path
 
 import numpy as np
@@ -24,77 +29,44 @@ import pandas as pd
 from . import __version__
 from .geometry import solar_angles
 from .io import meteo_for, read_l1_folder, read_meteo_csv
-from .overpass import overpasses_for_station, pair, read_products, read_times_csv, unique_overpasses
+from .overpass import (is_product_name, overpasses_for_station, pair, read_products, read_times_csv,
+                       unique_overpasses)
 from .qc import IlluminationSettings, l1_flags, qwip, read_edmax_csv
 from .qc.illumination import daily_metrics, ed_series, edmax_by_date, mape_centred, mape_window, modelled_ed
-from .srf import available_sensors, resample
-from .table import ILLUMINATION_CHECK, MEASUREMENT_CHECKS, add_usable, band_columns, platform_bands, write_csv
-from .threec import MODEL_GRID, fit_one, init_worker
+from .settings import Settings
+from .srf import available_sensors, load_srf, resample
+from .table import (ILLUMINATION_CHECK, MEASUREMENT_CHECKS, RUN_SETTINGS, TABLES, add_usable, band_columns,
+                    platform_bands, write_csv)
+from .threec import MODEL_GRID, available_models, fit_one, init_worker
 from .types import Spectra, ThreeCResult
 
-TABLES = {
-    "measurements": "insitu_measurements.csv",
-    "pairs": "insitu_overpass_pairs.csv",
-    "summary": "overpass_summary.csv",
-    "hyperspectral": "rrs_hyperspectral.csv",
-    "daily": "illumination_daily.csv",
-}
+__all__ = ["Settings", "TABLES", "edmax_table", "load_overpasses", "process", "process_station", "run_fits"]
 
-
-@dataclass
-class Settings:
-    """Settings of a run. The criteria and windows default to the settings of the paper.
-
-    threec          3C implementation, ``jax`` (Werther) or ``o25`` (Pitarch)
-    threec_options  keyword options of the implementation (see ``wispstation_rrs.threec``)
-    window_min      matchup window around an overpass (minutes)
-    illum_window_min
-                    window of the illumination MAPE around an overpass or a measurement (minutes)
-    context_min     measurements within this time of an overpass are listed in the pairs table
-    rh, water_temp, pressure
-                    defaults for measurements without a meteo row (pressure None: barometric
-                    pressure at the station altitude)
-    sensors         sensors of the band Rrs (None: every sensor with a band response file)
-    min_coverage    minimum share of the band response covered by the spectrum
-    qwip_max        limit of the absolute QWIP score
-    mape_max        limit of the illumination MAPE (%)
-    sza_max         limit of the solar zenith angle (None: no limit)
-    fit             ``all`` measurements or only those in a matchup ``window``
-    workers         number of worker processes of the 3C fits
-    resume          take the 3C results of earlier runs from the cache
-    """
-
-    threec: str = "jax"
-    threec_options: dict = field(default_factory=dict)
-    window_min: float = 15.0
-    illum_window_min: float = 15.0
-    context_min: float = 60.0
-    rh: float = 60.0
-    water_temp: float = 20.0
-    pressure: float | None = None
-    meteo_tolerance_min: float = 90.0
-    sensors: tuple | None = None
-    min_coverage: float = 0.99
-    qwip_max: float = 0.2
-    mape_max: float = 20.0
-    sza_max: float | None = None
-    fit: str = "all"
-    workers: int = 2
-    resume: bool = True
-    plots: bool = True
-    progress: bool = True
-
-    def illumination(self) -> IlluminationSettings:
-        return IlluminationSettings(overpass_window_min=float(self.illum_window_min),
-                                    mape_threshold=float(self.mape_max))
+# Part of the key of every cached fit. A change discards the caches of earlier runs, so it is
+# raised only when the fits themselves change, not with every release of the package.
+CACHE_VERSION = "0.1.0"
+# libraries whose versions are written to the run settings
+_LIBRARIES = ("numpy", "scipy", "pandas", "pvlib", "lmfit", "jax", "jaxlib")
 
 
 def load_overpasses(products=None, times=None) -> pd.DataFrame:
     """One row per acquisition from product names (file, folder or list) and a times CSV."""
+    if products is None:
+        sources = []
+    elif isinstance(products, (list, tuple)):
+        sources = list(products)
+    else:
+        sources = [products]
     items = []
-    for source in ([] if products is None else (products if isinstance(products, (list, tuple)) else [products])):
-        p = Path(str(source))
-        items += read_products(p) if (p.is_file() or p.is_dir()) else read_products([str(source)])
+    for source in sources:
+        path = Path(str(source))
+        if path.is_file() or path.is_dir():
+            items += read_products(path)
+        elif is_product_name(str(source)):
+            items += read_products([str(source)])
+        else:
+            raise FileNotFoundError(
+                f"No such file or folder, and not a Sentinel-2 or Sentinel-3 product name: {source}")
     if times is not None:
         items += read_times_csv(times)
     return unique_overpasses(items)
@@ -104,7 +76,7 @@ def load_overpasses(products=None, times=None) -> pd.DataFrame:
 
 def _task_key(model: str, options: dict, args: dict) -> str:
     h = hashlib.sha1()
-    h.update(json.dumps([model, options, __version__], sort_keys=True, default=str).encode())
+    h.update(json.dumps([model, options, CACHE_VERSION], sort_keys=True, default=str).encode())
     for name in ("wavelength", "ed", "ls", "lu"):
         h.update(np.ascontiguousarray(args[name], dtype=float).tobytes())
     h.update(json.dumps([args[k] for k in ("sza", "vza", "raa", "rh", "pressure", "water_temp")]).encode())
@@ -113,7 +85,8 @@ def _task_key(model: str, options: dict, args: dict) -> str:
 
 def _save_cache(path: Path, keys: list, results: list) -> None:
     names = list(dict.fromkeys(k for r in results for k in r.params))  # parameter order of the model
-    params = np.array([[r.params.get(k, np.nan) for k in names] for r in results], dtype=float).reshape(len(results), len(names))
+    params = np.array([[r.params.get(k, np.nan) for k in names] for r in results], dtype=float)
+    params = params.reshape(len(results), len(names))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp.npz")
     np.savez_compressed(
@@ -125,89 +98,128 @@ def _save_cache(path: Path, keys: list, results: list) -> None:
     tmp.replace(path)
 
 
+_CACHE_ARRAYS = ("keys", "wavelength", "rrs", "rrs_model", "rrs_surface", "cost", "success", "nfev", "message",
+                 "param_names", "params")
+
+
 def _load_cache(path: Path) -> dict:
+    """{key: ThreeCResult} of a cache file, empty when the file is missing or cannot be read."""
     try:
         with np.load(path, allow_pickle=False) as z:
-            names = list(z["param_names"])
-            out = {}
-            for i, key in enumerate(z["keys"]):
-                out[str(key)] = ThreeCResult(
-                    wavelength=z["wavelength"], rrs=z["rrs"][i], rrs_model=z["rrs_model"][i],
-                    rrs_surface=z["rrs_surface"][i], params={k: float(v) for k, v in zip(names, z["params"][i])},
-                    cost=float(z["cost"][i]), success=bool(z["success"][i]), message=str(z["message"][i]),
-                    nfev=int(z["nfev"][i]))
-            return out
-    except (OSError, KeyError, ValueError):
+            # every array is decompressed once, not once per measurement
+            a = {name: z[name] for name in _CACHE_ARRAYS}
+    except (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile):
         return {}
+    names = [str(n) for n in a["param_names"]]
+    out = {}
+    for i, key in enumerate(a["keys"]):
+        values = a["params"][i]
+        # a fit that raised has no parameters: earlier versions stored it as a row of NaN
+        params = {k: float(v) for k, v in zip(names, values)} if np.isfinite(values).any() else {}
+        out[str(key)] = ThreeCResult(
+            wavelength=a["wavelength"], rrs=a["rrs"][i], rrs_model=a["rrs_model"][i],
+            rrs_surface=a["rrs_surface"][i], params=params, cost=float(a["cost"][i]),
+            success=bool(a["success"][i]), message=str(a["message"][i]), nfev=int(a["nfev"][i]))
+    return out
 
 
-def run_fits(tasks: list, settings: Settings, cache_dir: Path | None = None) -> dict:
+def _fit_in_pool(pending: list, model: str, options: dict, workers: int, record) -> None:
+    """Fit ``pending`` in ``workers`` processes and pass every (task, result) to ``record``."""
+    ctx = mp.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx, initializer=init_worker,
+                             initargs=(model, options)) as ex:
+        queue = iter(pending)
+        running = {}
+        try:
+            while True:
+                while len(running) < 4 * workers:
+                    t = next(queue, None)
+                    if t is None:
+                        break
+                    running[ex.submit(fit_one, t["args"])] = t
+                if not running:
+                    break
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    record(running.pop(fut), fut.result())
+        except BrokenProcessPool as exc:
+            raise RuntimeError(
+                f"A worker process of the 3C fits stopped. Either the 3C model {model!r} could not be built with "
+                f"the options {options}, or the system ended the process (for example for lack of memory). "
+                "Run with one worker (--workers 1) to see the error of the model.") from exc
+        except BaseException:
+            # an interrupt: the fits still in the queue are dropped, those running end on their own
+            for fut in running:
+                fut.cancel()
+            raise
+
+
+def run_fits(tasks: list, settings: Settings, cache_dir: Path | None = None, stats: dict | None = None) -> dict:
     """Fit all tasks; returns {key: ThreeCResult}.
 
     ``tasks`` are dicts with ``key``, ``day`` (cache group, for example ``GFN_20220618``) and
-    ``args`` (keyword arguments of the fit). Groups whose fits are all in the cache are skipped.
+    ``args`` (keyword arguments of the fit). Fits found in the cache are not repeated. The fits of
+    a day are written to the cache when its last fit returns. When the run is interrupted, the
+    fits finished so far are written as well. A fit that raised is not kept in the cache, so a
+    later run tries it again. ``stats``, when given, receives the number of fits taken from the
+    cache (``cached``) and the number left to this run (``fitted``).
     """
     results = {}
-    groups: dict[str, list] = {}
-    for t in tasks:
-        groups.setdefault(t["day"], []).append(t)
     if cache_dir is not None and settings.resume:
-        for day in groups:
-            results.update(_load_cache(cache_dir / f"{day}.npz"))
+        for day in dict.fromkeys(t["day"] for t in tasks):
+            cached = _load_cache(cache_dir / f"{day}.npz")
+            results.update({key: res for key, res in cached.items() if res.params})
     pending = [t for t in tasks if t["key"] not in results]
-    remaining = {}
-    for t in pending:
-        remaining[t["day"]] = remaining.get(t["day"], 0) + 1
-
-    def finished(day):
-        if cache_dir is not None:
-            # fits of earlier runs of the day stay in the cache next to the new ones
-            path = cache_dir / f"{day}.npz"
-            kept = _load_cache(path) if path.is_file() else {}
-            kept.update({t["key"]: results[t["key"]] for t in groups[day]})
-            _save_cache(path, list(kept), list(kept.values()))
-
+    if stats is not None:
+        stats.update(cached=len(tasks) - len(pending), fitted=len(pending))
     if not pending:
         return results
+    remaining: dict[str, int] = {}
+    for t in pending:
+        remaining[t["day"]] = remaining.get(t["day"], 0) + 1
+    unsaved: dict[str, dict] = {}
     bar = None
     if settings.progress:
         from tqdm.auto import tqdm
         bar = tqdm(total=len(pending), desc=f"3C fits ({settings.threec})", unit="fit", dynamic_ncols=True)
+
+    def save(day):
+        new = unsaved.pop(day, {})
+        if cache_dir is None:
+            return
+        path = cache_dir / f"{day}.npz"
+        # fits of earlier runs of the day stay in the cache next to the new ones
+        kept = _load_cache(path) if path.is_file() else {}
+        kept.update(new)
+        kept = {key: res for key, res in kept.items() if res.params}
+        if kept:
+            _save_cache(path, list(kept), list(kept.values()))
+
+    def record(task, result):
+        results[task["key"]] = result
+        unsaved.setdefault(task["day"], {})[task["key"]] = result
+        remaining[task["day"]] -= 1
+        if remaining[task["day"]] == 0:
+            save(task["day"])
+        if bar is not None:
+            bar.update(1)
+
     options = dict(settings.threec_options)
+    workers = int(settings.workers)
     try:
-        if int(settings.workers) <= 1:
+        if workers <= 1:
             init_worker(settings.threec, options)
             for t in pending:
-                results[t["key"]] = fit_one(t["args"])
-                remaining[t["day"]] -= 1
-                if remaining[t["day"]] == 0:
-                    finished(t["day"])
-                if bar is not None:
-                    bar.update(1)
+                record(t, fit_one(t["args"]))
         else:
-            ctx = mp.get_context("spawn")
-            with ProcessPoolExecutor(max_workers=int(settings.workers), mp_context=ctx, initializer=init_worker,
-                                     initargs=(settings.threec, options)) as ex:
-                queue = iter(pending)
-                running = {}
-                while True:
-                    while len(running) < 4 * int(settings.workers):
-                        t = next(queue, None)
-                        if t is None:
-                            break
-                        running[ex.submit(fit_one, t["args"])] = t
-                    if not running:
-                        break
-                    done, _ = wait(running, return_when=FIRST_COMPLETED)
-                    for fut in done:
-                        t = running.pop(fut)
-                        results[t["key"]] = fut.result()
-                        remaining[t["day"]] -= 1
-                        if remaining[t["day"]] == 0:
-                            finished(t["day"])
-                        if bar is not None:
-                            bar.update(1)
+            _fit_in_pool(pending, settings.threec, options, workers, record)
     finally:
+        # after an interrupt or an error, the days in progress keep the fits finished so far
+        for day in list(unsaved):
+            try:
+                save(day)
+            except OSError as exc:
+                warnings.warn(f"The 3C results of {day} could not be written to the cache: {exc}")
         if bar is not None:
             bar.close()
     return results
@@ -215,10 +227,15 @@ def run_fits(tasks: list, settings: Settings, cache_dir: Path | None = None) -> 
 
 # per station --------------------------------------------------------------------------------------
 
-def _base_table(sp: Spectra, settings: Settings, meteo_table) -> pd.DataFrame:
+def _station_with_coordinates(sp: Spectra):
     st = sp.attrs["station_info"]
     if not (np.isfinite(st.lat) and np.isfinite(st.lon)):
         raise ValueError(f"Station {sp.station} has no coordinates: pass station=custom_station(...)")
+    return st
+
+
+def _base_table(sp: Spectra, settings: Settings, meteo_table) -> pd.DataFrame:
+    st = _station_with_coordinates(sp)
     meta = sp.meta
     t = pd.DatetimeIndex(meta["time_utc"])
     local = t.tz_convert(st.timezone)
@@ -250,16 +267,18 @@ def _tasks(sp: Spectra, base: pd.DataFrame, fit_mask: np.ndarray, settings: Sett
                 "rh": float(r["rh_percent"]), "pressure": float(r["pressure_hpa"]),
                 "water_temp": float(r["water_temperature_c"])}
         key = _task_key(settings.threec, settings.threec_options, args)
-        tasks.append({"key": key, "day": f"{sp.station}_{r['date_local'].replace('-', '')}", "args": args, "index": int(i)})
+        day = f"{sp.station}_{r['date_local'].replace('-', '')}"
+        tasks.append({"key": key, "day": day, "args": args, "index": int(i)})
     return tasks
 
 
 def _threec_columns(base: pd.DataFrame, tasks: list, results: dict, settings: Settings, not_fitted: np.ndarray):
     n = len(base)
     rrs = np.full((n, MODEL_GRID.size), np.nan)
-    cols = {"threec_model": settings.threec, "threec_fitted": np.zeros(n, dtype=bool),
+    # threec_ok is filled after the loop and keeps its place among the columns
+    cols = {"threec_model": settings.threec, "threec_fitted": np.zeros(n, dtype=bool), "threec_ok": None,
             "threec_converged": np.zeros(n, dtype=bool), "threec_cost": np.full(n, np.nan),
-            "threec_nfev": np.zeros(n, dtype=int), "threec_message": np.asarray(not_fitted, dtype=object)}
+            "threec_nfev": np.zeros(n, dtype=int), "threec_message": np.array(not_fitted, dtype=object)}
     params = {}
     for t in tasks:
         i, res = t["index"], results[t["key"]]
@@ -272,8 +291,8 @@ def _threec_columns(base: pd.DataFrame, tasks: list, results: dict, settings: Se
         cols["threec_message"][i] = res.message
         for k, v in res.params.items():
             params.setdefault(f"p_{k}", np.full(n, np.nan))[i] = v
+    cols["threec_ok"] = np.isfinite(rrs).all(axis=1)
     out = pd.DataFrame(cols, index=base.index)
-    out.insert(2, "threec_ok", np.isfinite(rrs).all(axis=1))
     for k, v in params.items():
         out[k] = v
     return out, rrs
@@ -290,7 +309,10 @@ def _illumination(sp: Spectra, base: pd.DataFrame, illum: IlluminationSettings, 
     daily["actual_wl"] = actual_wl
     key = pd.DatetimeIndex(base["time_utc"]).floor("us")
     c = centred.set_index("time_utc")
-    take = lambda col: c[col].reindex(key).to_numpy()  # noqa: E731
+
+    def take(col):
+        return c[col].reindex(key).to_numpy()
+
     cols = pd.DataFrame({
         "ed560": take("ed"), "ed560_model": take("ed_model").astype(float),
         "ed560_rel_error_percent": take("rel_error_percent").astype(float), "ed_max": take("ed_max").astype(float),
@@ -393,6 +415,65 @@ def process_station(sp: Spectra, settings: Settings, overpasses: pd.DataFrame, r
     return {"measurements": meas, "pairs": pairs, "summary": summary, "hyperspectral": hyper, "daily": daily}
 
 
+def _check_settings(s: Settings) -> None:
+    """Raise ValueError for a setting that would otherwise fail only after the fits."""
+    if s.fit not in ("all", "window"):
+        raise ValueError("fit must be 'all' or 'window'")
+    if str(s.threec).lower() not in available_models():
+        raise ValueError(f"Unknown 3C implementation {s.threec!r}. Available: {', '.join(available_models())}")
+    if not 0.0 <= float(s.min_coverage) <= 1.0:
+        raise ValueError("min_coverage must lie between 0 and 1")
+    for name in ("window_min", "illum_window_min", "context_min", "meteo_tolerance_min"):
+        if not float(getattr(s, name)) >= 0:
+            raise ValueError(f"{name} must be zero or more minutes")
+    for sensor in s.sensors or ():
+        load_srf(sensor)  # raises for a sensor without a response file
+
+
+def _check_writable(out: Path) -> None:
+    """Raise PermissionError when an output file of an earlier run cannot be written again."""
+    for file in [*TABLES.values(), RUN_SETTINGS]:
+        path = out / file
+        if path.is_file():
+            try:
+                with open(path, "a", encoding="utf-8"):
+                    pass
+            except OSError as exc:
+                raise PermissionError(f"Cannot write {path}. Is the file open in another program?") from exc
+
+
+def _versions() -> dict:
+    out = {}
+    for name in _LIBRARIES:
+        try:
+            out[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            out[name] = None
+    return out
+
+
+def edmax_table(l1, station=None, settings: IlluminationSettings | None = None, progress: bool = False) -> pd.DataFrame:
+    """EdMax per station and local date from the L1 files ``l1``, without any 3C fit.
+
+    Only the band of the illumination criterion (nearest 560 nm) is kept of every file, so a
+    station archive of several years can be read. Returns ``station``, ``date_local``, ``ed_max``,
+    ``ed_max_source``, ``n_noon_samples`` and ``n_noon_days``: the values that :func:`process`
+    computes for the same files, in the layout that it reads as ``edmax``.
+    """
+    s = settings or IlluminationSettings()
+    spectra = read_l1_folder(l1, station=station, progress=progress, band=s.target_wl, band_tol=s.wl_tol)
+    if not spectra:
+        raise ValueError(f"No L1 measurements found in {l1}")
+    parts = []
+    for sp in spectra:
+        st = _station_with_coordinates(sp)
+        ed_df, _ = ed_series(sp, s, st)
+        part = edmax_by_date(ed_df, st, settings=s)
+        part.insert(0, "station", sp.station)
+        parts.append(part)
+    return pd.concat(parts, ignore_index=True)
+
+
 def process(l1, out_dir, settings: Settings | None = None, products=None, times=None, meteo=None, edmax=None,
             station=None) -> dict:
     """Process the L1 files ``l1`` (folder, file or list) and write the outputs to ``out_dir``.
@@ -401,62 +482,84 @@ def process(l1, out_dir, settings: Settings | None = None, products=None, times=
     ``times`` a CSV file of overpass times. Without either, each measurement is checked in a window
     centred on itself and no pairs or summary are written. ``meteo`` is a CSV file of RH, pressure
     and water temperature, ``edmax`` a CSV file of EdMax per date and ``station`` a station for all
-    files. Returns the tables as DataFrames.
+    files. The settings and the small input files are checked before the L1 files are read and the
+    fits start. Returns the tables as DataFrames.
     """
     s = settings or Settings()
-    if s.fit not in ("all", "window"):
-        raise ValueError("fit must be 'all' or 'window'")
+    _check_settings(s)
+    overpasses = load_overpasses(products, times)
+    if s.fit == "window" and overpasses.empty:
+        raise ValueError("fit='window' fits the measurements in the matchup windows and needs overpass times: "
+                         "give products or times, or fit all measurements")
+    meteo_table = read_meteo_csv(meteo) if meteo else None
+    edmax_rows = read_edmax_csv(edmax) if edmax else None
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    spectra = read_l1_folder(l1, station=station)
+    _check_writable(out)
+    spectra = read_l1_folder(l1, station=station, progress=s.progress)
     if not spectra:
         raise ValueError(f"No L1 measurements found in {l1}")
-    overpasses = load_overpasses(products, times)
-    meteo_table = read_meteo_csv(meteo) if meteo else None
-    edmax_table = read_edmax_csv(edmax) if edmax else None
 
     prepared = []
     all_tasks = []
     for sp in spectra:
         base = _base_table(sp, s, meteo_table)
-        fit_mask = base["spectra_finite"].to_numpy() & base["spectra_positive"].to_numpy() & (base["sza"].to_numpy() < 90)
-        not_fitted = np.where(~(base["spectra_finite"] & base["spectra_positive"]).to_numpy(), "not fitted: L1 spectra",
-                              np.where(base["sza"].to_numpy() >= 90, "not fitted: sun below the horizon", ""))
+        l1_usable = (base["spectra_finite"] & base["spectra_positive"]).to_numpy()
+        sun_up = base["sza"].to_numpy() < 90
+        fit_mask = l1_usable & sun_up
+        not_fitted = np.where(~l1_usable, "not fitted: L1 spectra",
+                              np.where(~sun_up, "not fitted: sun below the horizon", ""))
         if s.fit == "window":
             near = np.zeros(len(base), dtype=bool)
-            own = overpasses_for_station(overpasses, sp.attrs["station_info"]) if len(overpasses) else overpasses
+            own = overpasses_for_station(overpasses, sp.attrs["station_info"])
             if len(own):
-                near[pair(base, own, window_min=s.window_min)["measurement_index"].unique()] = True
+                near[pair(base, own, window_min=s.window_min)["measurement_index"].to_numpy(dtype=int)] = True
             not_fitted = np.where(fit_mask & ~near, "not fitted: outside the matchup windows", not_fitted)
             fit_mask &= near
         tasks = _tasks(sp, base, fit_mask, s)
         prepared.append((sp, base, tasks, not_fitted.astype(object)))
         all_tasks += tasks
 
-    results = run_fits(all_tasks, s, cache_dir=out / "cache" / s.threec)
-    parts = [process_station(sp, s, overpasses, results, tasks, base, nf, edmax_table)
+    stats = {}
+    results = run_fits(all_tasks, s, cache_dir=out / "cache" / s.threec, stats=stats)
+    parts = [process_station(sp, s, overpasses, results, tasks, base, nf, edmax_rows)
              for sp, base, tasks, nf in prepared]
-    tables = {name: pd.concat([p[name] for p in parts if len(p[name])], ignore_index=True)
-              if any(len(p[name]) for p in parts) else pd.DataFrame() for name in parts[0]}
+    tables = {}
+    for name in TABLES:
+        frames = [p[name] for p in parts if len(p[name])]
+        tables[name] = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if len(overpasses) and not len(tables["summary"]):
+        context = max(float(s.context_min), float(s.window_min))
+        warnings.warn(f"{len(overpasses)} overpasses were read, but none has a measurement of a station it applies "
+                      f"to within {context:g} min. The pairs table and the overpass summary are not written.")
 
     for name, file in TABLES.items():
+        path = out / file
         if len(tables[name]):
-            write_csv(tables[name], out / file)
+            write_csv(tables[name], path)
+        elif path.is_file():
+            path.unlink()  # table of an earlier run in this folder that this run does not have
+    read_keys = ("skipped_files", "n_duplicates_dropped", "n_invalid_times_dropped", "n_masked_values")
     run = {
-        "package": "wispstation-rrs", "version": __version__, "settings": asdict(s),
+        "package": "wispstation-rrs", "version": __version__, "versions": _versions(), "settings": asdict(s),
         "illumination": asdict(s.illumination()),
         "sensors": list(s.sensors) if s.sensors else available_sensors(),
-        "inputs": {"l1": str(l1), "products": None if products is None else [str(p) for p in np.atleast_1d(products)],
+        "inputs": {"l1": str(l1),
+                   "products": None if products is None else [str(p) for p in np.atleast_1d(products)],
                    "times": None if times is None else str(times), "meteo": None if meteo is None else str(meteo),
-                   "edmax": None if edmax is None else str(edmax), "station": None if station is None else str(station)},
+                   "edmax": None if edmax is None else str(edmax),
+                   "station": None if station is None else str(station)},
         "files": {sp.station: sp.attrs.get("files", []) for sp in spectra},
+        "read": {sp.station: {key: sp.attrs.get(key) for key in read_keys} for sp in spectra},
         "counts": {"measurements": int(len(tables["measurements"])),
                    "fitted": int(tables["measurements"]["threec_fitted"].sum()),
+                   "fits_from_cache": int(stats.get("cached", 0)),
                    "usable": int(tables["measurements"]["insitu_usable"].sum()),
+                   "overpasses_read": int(len(overpasses)),
                    "overpasses": int(len(tables["summary"])),
                    "matchups_usable": int(tables["summary"]["matchup_usable"].sum()) if len(tables["summary"]) else 0},
     }
-    (out / "run_settings.json").write_text(json.dumps(run, indent=1, default=str), encoding="utf-8")
+    (out / RUN_SETTINGS).write_text(json.dumps(run, indent=1, default=str), encoding="utf-8")
     if s.plots:
         from .plots import plot_run
         plot_run(tables, out / "plots", s)

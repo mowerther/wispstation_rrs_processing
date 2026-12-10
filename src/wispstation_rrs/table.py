@@ -6,6 +6,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+# table name -> file name in the output folder of a run
+TABLES = {
+    "measurements": "insitu_measurements.csv",
+    "pairs": "insitu_overpass_pairs.csv",
+    "summary": "overpass_summary.csv",
+    "hyperspectral": "rrs_hyperspectral.csv",
+    "daily": "illumination_daily.csv",
+}
+RUN_SETTINGS = "run_settings.json"
+
 # check column -> reason code when the check fails, in the order of the processing
 MEASUREMENT_CHECKS = {
     "qual_ok": "L1_FLAG",
@@ -51,6 +61,7 @@ def _format_time(series: pd.Series) -> pd.Series:
 def write_csv(df: pd.DataFrame, path) -> Path:
     """Write a table with ISO 8601 times (UTC offset kept) and floats with 12 significant digits."""
     path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     out = df.copy()
     for col in out.columns:
         s = out[col]
@@ -60,7 +71,10 @@ def write_csv(df: pd.DataFrame, path) -> Path:
     return path
 
 
-def read_table(path, time_columns=("time_utc", "overpass_time_utc", "closest_time_utc", "usable_time_utc")) -> pd.DataFrame:
+TIME_COLUMNS = ("time_utc", "overpass_time_utc", "closest_time_utc", "usable_time_utc")
+
+
+def read_table(path, time_columns=TIME_COLUMNS) -> pd.DataFrame:
     """Read an output table back with its UTC time columns parsed."""
     df = pd.read_csv(path, low_memory=False)
     for col in time_columns:

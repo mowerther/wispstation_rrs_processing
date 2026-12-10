@@ -2,6 +2,7 @@
 import shutil
 from pathlib import Path
 
+import netCDF4
 import numpy as np
 import pandas as pd
 import pytest
@@ -14,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 EXAMPLES = HERE.parent / "examples"
 L1 = EXAMPLES / "l1"
 GFN_FILE = "L1B_Lake_Greifen_Sprectral_20220618_040005.nc"
+TRS_FILE = "WISPstation012_20250710_L1_SPEC.nc"
 
 
 @pytest.fixture(scope="module")
@@ -83,6 +85,40 @@ def test_station_override_and_errors(tmp_path):
     assert sp.station == "ABC" and len(sp) == 45 and sp.attrs["file_format"] == "datalakes"
     with pytest.raises(FileNotFoundError):
         list_l1_files(tmp_path / "missing")
+    with pytest.raises(ValueError, match="Unknown time zone"):
+        custom_station("ABC", 47.0, 8.0, 400.0, timezone="Europe/Zuerich")
+
+
+def test_station_override_of_a_named_file(tmp_path):
+    shutil.copy(L1 / GFN_FILE, tmp_path / GFN_FILE)
+    with pytest.warns(UserWarning, match="1 files carry the name of station GFN and are read as station LXP"):
+        (sp,) = read_l1_folder(tmp_path, station="LXP")
+    assert sp.station == "LXP" and len(sp) == 45
+
+
+def test_skipped_files_are_reported(tmp_path):
+    shutil.copy(L1 / TRS_FILE, tmp_path / TRS_FILE)
+    # a file of the station without the radiometry
+    with netCDF4.Dataset(tmp_path / "WISPstation012_20250711_L1_SPEC.nc", "w") as ds:
+        ds.createDimension("time", 1)
+        ds.createVariable("time", "f8", ("time",))[:] = [0.0]
+    with pytest.warns(UserWarning, match="1 L1 files of station TRS012 were skipped: WISPstation012_20250711"):
+        (sp,) = read_l1_folder(tmp_path)
+    assert len(sp) == 45 and list(sp.attrs["skipped_files"]) == ["WISPstation012_20250711_L1_SPEC.nc"]
+
+
+def test_single_band_read(spectra):
+    """One band of each file is enough for the illumination criterion and keeps an archive small."""
+    (sp,) = read_l1_folder(L1 / GFN_FILE, band=560.0)
+    full = spectra["GFN"]
+    i = int(np.argmin(np.abs(full.wavelength - 560.0)))
+    assert sp.wavelength.tolist() == [full.wavelength[i]]
+    assert np.array_equal(sp.ed[:, 0], full.ed[:, i]) and np.array_equal(sp.lu[:, 0], full.lu[:, i])
+    pd.testing.assert_frame_equal(sp.meta, full.meta)
+    with pytest.warns(UserWarning) as warned:
+        assert read_l1_folder(L1 / GFN_FILE, band=2000.0) == []
+    assert "no band within 5 nm of 2000 nm" in str(warned[0].message)
+    assert str(warned[1].message) == "No readable L1 files for station GFN."
 
 
 def test_meteo_csv(spectra):

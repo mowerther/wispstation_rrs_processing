@@ -9,15 +9,18 @@ import pandas as pd
 from netCDF4 import Dataset
 
 from ..stations import DATALAKES, WISPCLOUD, Station, get_station, parse_l1_filename, wispcloud_station_id
-from ..types import Spectra
+from ..types import Spectra, nearest_band
 from .datalakes import read_datalakes_file
 from .meteo import meteo_for, read_meteo_csv
 from .wispcloud import SkipFile, read_wispcloud_file
 
 __all__ = ["read_l1_folder", "read_l1_file", "list_l1_files", "read_meteo_csv", "meteo_for"]
 
-META_COLUMNS = ["station", "file", "time_utc", "ed_qual_ok", "ls_qual_ok", "lu_qual_ok", "rsr_qual_ok",
-                "ed_sensor", "ls_sensor", "lu_sensor", "theta_view", "direction_deg"]
+# columns of ``Spectra.meta``: the identity of a measurement, then the columns that the readers give
+IDENTITY_COLUMNS = ["station", "file", "time_utc"]
+READER_COLUMNS = ["ed_qual_ok", "ls_qual_ok", "lu_qual_ok", "rsr_qual_ok", "ed_sensor", "ls_sensor", "lu_sensor",
+                  "theta_view", "direction_deg"]
+META_COLUMNS = IDENTITY_COLUMNS + READER_COLUMNS
 
 
 def list_l1_files(path, recursive: bool = True) -> list[Path]:
@@ -58,18 +61,33 @@ def _station_and_format(path: Path, station: Station | None) -> tuple[str | None
     return code, fmt
 
 
-def _read_parts(files: list[Path], fmt: str, progress: bool) -> tuple[list, dict]:
+def _keep_band(part: dict, band: float, tol: float) -> bool:
+    """Reduce the spectra of ``part`` to the band nearest ``band``. False when none lies within ``tol``."""
+    i, _ = nearest_band(part["wavelength"], band, tol)
+    if i is None:
+        return False
+    part["wavelength"] = part["wavelength"][[i]]
+    for name in ("ed", "ls", "lu"):
+        part[name] = part[name][:, [i]]
+    return True
+
+
+def _read_parts(files: list[Path], fmt: str, progress: bool, label: str = "", band: float | None = None,
+                band_tol: float = 5.0) -> tuple[list, dict]:
     reader = read_wispcloud_file if fmt == WISPCLOUD else read_datalakes_file
     parts, skipped = [], {}
     iterator = files
     if progress:
         from tqdm.auto import tqdm
-        iterator = tqdm(files, desc="Reading L1 files")
+        iterator = tqdm(files, desc=f"Reading L1 files {label}".rstrip(), unit="file", dynamic_ncols=True)
     for fp in iterator:
         try:
             part = reader(fp)
         except SkipFile as exc:
             skipped[fp.name] = str(exc)
+            continue
+        if band is not None and not _keep_band(part, band, band_tol):
+            skipped[fp.name] = f"no band within {band_tol:g} nm of {band:g} nm"
             continue
         part["file"] = fp.name
         parts.append(part)
@@ -107,7 +125,7 @@ def _merge(code: str, station: Station, fmt: str, parts: list, skipped: dict) ->
         "file": files[idx],
         "time_utc": pd.to_datetime(time[idx], unit="s", utc=True).as_unit("ns"),
     })
-    for name in META_COLUMNS[3:]:
+    for name in READER_COLUMNS:
         meta[name] = cols[name][idx]
     meta = meta.reset_index(drop=True)
 
@@ -123,7 +141,8 @@ def _merge(code: str, station: Station, fmt: str, parts: list, skipped: dict) ->
     return Spectra(code, np.asarray(wavelength, dtype=float), ed[idx], ls[idx], lu[idx], meta, attrs)
 
 
-def read_l1_folder(path, station=None, recursive: bool = True, progress: bool = False) -> list[Spectra]:
+def read_l1_folder(path, station=None, recursive: bool = True, progress: bool = False, band: float | None = None,
+                   band_tol: float = 5.0) -> list[Spectra]:
     """Read all L1 files of a folder, a file or a list of files into one :class:`Spectra` per station.
 
     The station and the file format come from the file names (``L1B_Lake_Greifen_*``,
@@ -132,19 +151,24 @@ def read_l1_folder(path, station=None, recursive: bool = True, progress: bool = 
     files to that station, for example for a user-defined site. The measurements of all files are
     sorted by time, so days split over several files are merged, and exact duplicate times are
     dropped (the first occurrence in file name order is kept). ``attrs`` records the number of
-    dropped duplicates, the files read and the files skipped.
+    dropped duplicates, the files read and the files skipped, and a warning names skipped files.
+
+    ``band`` (nm) keeps only the band nearest that wavelength of every file, within ``band_tol``.
+    The spectra then have one column, which is enough for the illumination criterion and lets a
+    station archive of several years fit in memory.
     """
     station_obj = get_station(station) if station is not None else None
     groups: dict[str, dict] = {}
     unknown = []
+    renamed: dict[str, int] = {}
     for fp in list_l1_files(path, recursive=recursive):
         code, fmt = _station_and_format(fp, station_obj)
-        if fmt is None:
+        if fmt is None or code is None:
             unknown.append(fp.name)
             continue
-        if code is None:
-            unknown.append(fp.name)
-            continue
+        named = parse_l1_filename(fp)[0]
+        if station_obj is not None and named is not None and named != station_obj.code:
+            renamed[named] = renamed.get(named, 0) + 1
         group = groups.setdefault(code, {"fmt": fmt, "files": []})
         if group["fmt"] != fmt:
             raise ValueError(f"Files of station {code} come in two formats ({group['fmt']} and {fmt}).")
@@ -153,6 +177,8 @@ def read_l1_folder(path, station=None, recursive: bool = True, progress: bool = 
         raise ValueError("Cannot tell the station of: " + ", ".join(unknown[:5])
                          + (" ..." if len(unknown) > 5 else "")
                          + ". Pass station= (a built-in code or custom_station(...)).")
+    for named, n in renamed.items():
+        warnings.warn(f"{n} files carry the name of station {named} and are read as station {station_obj.code}.")
 
     out = []
     for code in sorted(groups):
@@ -163,14 +189,20 @@ def read_l1_folder(path, station=None, recursive: bool = True, progress: bool = 
             try:
                 st = get_station(code)
             except KeyError:
-                warnings.warn(f"No built-in station for {code}: geometry and the illumination check need "
+                warnings.warn(f"No built-in station for {code}: geometry and the illumination criterion need "
                               "station=custom_station(...).")
                 st = Station(code, code, np.nan, np.nan, np.nan, "UTC", file_format=group["fmt"])
-        parts, skipped = _read_parts(group["files"], group["fmt"], progress)
-        if not parts:
+        parts, skipped = _read_parts(group["files"], group["fmt"], progress, label=code, band=band,
+                                     band_tol=band_tol)
+        sp = _merge(st.code, st, group["fmt"], parts, skipped) if parts else None
+        if skipped:
+            shown = "; ".join(f"{name} ({reason})" for name, reason in list(skipped.items())[:3])
+            more = f" and {len(skipped) - 3} more" if len(skipped) > 3 else ""
+            warnings.warn(f"{len(skipped)} L1 files of station {code} were skipped: {shown}{more}.")
+        if sp is None:
             warnings.warn(f"No readable L1 files for station {code}.")
             continue
-        out.append(_merge(st.code, st, group["fmt"], parts, skipped))
+        out.append(sp)
     return out
 
 

@@ -1,9 +1,9 @@
 """Satellite overpasses from product names or time tables, and their pairing with measurements.
 
 Sentinel-2 MSI names (``S2A_MSIL1C_20220618T102559_N0510_R108_T32TMT_...``, also ``MSIL2A``) give
-the sensing start time in UTC and the tile. Sentinel-3 OLCI names (``S3A_OL_1_EFR____<start>_<stop>_...``,
-also ``OL_1_ERR`` and ``OL_2_WFR``) give the start and stop of the acquisition: the overpass time
-is their midpoint.
+the sensing start time in UTC and the tile. Sentinel-3 OLCI names
+(``S3A_OL_1_EFR____<start>_<stop>_...``, also ``OL_1_ERR``, ``OL_2_WFR`` and ``OL_2_WRR``) give
+the start and stop of the acquisition: the overpass time is their midpoint.
 
 An overpass is paired with a station when it carries no station code or the code of that station,
 and when it has no tile, the station lists no tiles, or one of its tiles covers the station.
@@ -17,7 +17,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-S2_RE = re.compile(r"^(S2[ABC])_MSI(L1C|L2A)_(\d{8}T\d{6})_(?:N(\d{4})_)?(?:R(\d{3})_)?(?:T(\w{5})_)?")
+# The fields after the sensing time are optional, and the name may end at any of them.
+S2_RE = re.compile(r"^(S2[ABC])_MSI(L1C|L2A)_(\d{8}T\d{6})(?:_N(\d{4}))?(?:_R(\d{3}))?(?:_T(\w{5}))?(?:_|$)")
 S3_RE = re.compile(r"^(S3[ABC])_OL_(1_E[FR]R|2_W[FR]R)_+(\d{8}T\d{6})_(\d{8}T\d{6})_")
 _EXTENSIONS = (".safe.zip", ".sen3.zip", ".safe", ".sen3", ".zip", ".nc")
 
@@ -64,6 +65,7 @@ def parse_product_name(name: str) -> Overpass:
 
 
 def is_product_name(name: str) -> bool:
+    """True for a Sentinel-2 MSI or Sentinel-3 OLCI product name (with or without extension)."""
     product = _strip_extension(name)
     return bool(S2_RE.match(product) or S3_RE.match(product))
 
@@ -117,7 +119,10 @@ def _platform_info(platform) -> tuple[str, str, str]:
 
 
 def read_times_csv(path) -> list[Overpass]:
-    """Overpasses from a CSV file with ``time_utc`` and the optional columns ``platform``, ``label`` and ``station``."""
+    """Overpasses from a CSV file of times.
+
+    The column ``time_utc`` is required. ``platform``, ``label`` and ``station`` are optional.
+    """
     df = pd.read_csv(path, comment="#")
     if "time_utc" not in df.columns:
         raise ValueError(f"{path}: the column time_utc is required")
@@ -128,7 +133,10 @@ def read_times_csv(path) -> list[Overpass]:
         label = df["label"].iloc[i] if "label" in df.columns else None
         label = None if label is None or (isinstance(label, float) and np.isnan(label)) else str(label)
         station = df["station"].iloc[i] if "station" in df.columns else None
-        station = None if station is None or pd.isna(station) or not str(station).strip() else str(station).strip().upper()
+        if station is None or pd.isna(station) or not str(station).strip():
+            station = None
+        else:
+            station = str(station).strip().upper()
         out.append(Overpass(label or "", mission, platform, sensor, pd.Timestamp(t), label=label, station=station))
     return sorted(out, key=lambda o: (o.time_utc, o.product))
 
@@ -192,7 +200,9 @@ def overpasses_for_station(overpasses: pd.DataFrame, station) -> pd.DataFrame:
     keep, products, tile_col = [], [], []
     for _, o in overpasses.iterrows():
         if str(o.get("station", "") or "").upper() not in ("", code):
-            keep.append(False), products.append(o["product"]), tile_col.append(o.get("tile", ""))
+            keep.append(False)
+            products.append(o["product"])
+            tile_col.append(o.get("tile", ""))
             continue
         prods = [p for p in str(o["product"]).split(";") if p]
         tls = str(o.get("tile", "") or "").split(";") if prods else []
@@ -217,14 +227,15 @@ def pair(spectra_meta, overpasses, window_min: float = 15.0) -> pd.DataFrame:
     Spectra itself). ``overpasses`` is an overpass table of :func:`unique_overpasses` (its index
     gives ``overpass_id``) or a list, whose products of the same acquisition are then counted as
     one overpass. Returns one row per overpass and measurement within ``window_min`` minutes:
-    ``overpass_id``,
-    ``product``, ``platform``, ``sensor``, ``overpass_time_utc``, ``station``,
+    ``overpass_id``, ``product``, ``platform``, ``sensor``, ``overpass_time_utc``, ``station``,
     ``measurement_index`` (row of ``meta``), ``time_utc``, ``delta_min`` (measurement minus
     overpass), ``abs_delta_min`` and ``is_closest`` (the measurement nearest to the overpass).
     """
     meta = spectra_meta.meta if hasattr(spectra_meta, "meta") else spectra_meta
-    ov = overpasses if isinstance(overpasses, pd.DataFrame) and "tile" in overpasses.columns \
-        else unique_overpasses(overpasses)
+    if isinstance(overpasses, pd.DataFrame) and "tile" in overpasses.columns:
+        ov = overpasses
+    else:
+        ov = unique_overpasses(overpasses)
     t_meas = pd.DatetimeIndex(pd.to_datetime(meta["time_utc"], utc=True)).as_unit("ns")
     t_ns = t_meas.asi8
     station = meta["station"].to_numpy() if "station" in meta.columns else np.full(len(meta), "")

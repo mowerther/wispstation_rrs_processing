@@ -8,16 +8,30 @@ import pandas as pd
 import pytest
 
 import wispstation_rrs.batch as batch
-from wispstation_rrs.threec.base import failed_result
 from wispstation_rrs.batch import Settings, load_overpasses, process
 from wispstation_rrs.cli import main
 from wispstation_rrs.plots import plot_folder
 from wispstation_rrs.table import read_table
+from wispstation_rrs.threec.base import failed_result
+from wispstation_rrs.types import ThreeCResult
 
 HERE = Path(__file__).resolve().parent
 EXAMPLES = HERE.parent / "examples"
 TRS = "WISPstation012_20250710_L1_SPEC.nc"
 WAVELENGTHS = range(350, 901)
+INPUTS = dict(products=EXAMPLES / "overpasses.txt", meteo=EXAMPLES / "meteo.csv", edmax=EXAMPLES / "edmax.csv")
+
+
+def fitted(value=0.004):
+    """Stand-in for a fit that returned: a flat spectrum and one parameter."""
+    grid = np.arange(350.0, 901.0)
+    flat = np.full(grid.size, value)
+    return ThreeCResult(wavelength=grid, rrs=flat, rrs_model=flat, rrs_surface=flat, params={"C_chl": 1.0},
+                        cost=0.0, success=True, message="stand-in", nfev=1)
+
+
+def day_tasks(keys, day="GFN_20220618"):
+    return [{"key": k, "day": day, "args": {"sza": k}} for k in keys]
 
 
 @pytest.fixture(scope="module")
@@ -158,14 +172,177 @@ def test_load_overpasses_names_and_times(tmp_path):
 
 def test_cache_keeps_earlier_fits(tmp_path, monkeypatch):
     calls = []
-    monkeypatch.setattr(batch, "fit_one", lambda args: calls.append(args["sza"]) or failed_result("x"))
+    monkeypatch.setattr(batch, "fit_one", lambda args: calls.append(args["sza"]) or fitted())
     s = Settings(workers=1, progress=False)
-    def tasks(keys):
-        return [{"key": k, "day": "GFN_20220618", "args": {"sza": k}} for k in keys]
-    batch.run_fits(tasks(["a", "b", "c"]), s, cache_dir=tmp_path)
-    batch.run_fits(tasks(["a", "d"]), s, cache_dir=tmp_path)
-    batch.run_fits(tasks(["a", "b", "c", "d"]), s, cache_dir=tmp_path)
+    batch.run_fits(day_tasks(["a", "b", "c"]), s, cache_dir=tmp_path)
+    batch.run_fits(day_tasks(["a", "d"]), s, cache_dir=tmp_path)
+    stats = {}
+    batch.run_fits(day_tasks(["a", "b", "c", "d"]), s, cache_dir=tmp_path, stats=stats)
     assert calls == ["a", "b", "c", "d"]
+    assert stats == {"cached": 4, "fitted": 0}
+
+
+def test_failed_fit_is_tried_again(tmp_path, monkeypatch):
+    calls = []
+
+    def fit(args):
+        calls.append(args["sza"])
+        return failed_result("ValueError: out of range") if args["sza"] == "b" else fitted()
+
+    monkeypatch.setattr(batch, "fit_one", fit)
+    s = Settings(workers=1, progress=False)
+    first = batch.run_fits(day_tasks(["a", "b", "c"]), s, cache_dir=tmp_path)
+    again = batch.run_fits(day_tasks(["a", "b", "c"]), s, cache_dir=tmp_path)
+    assert calls == ["a", "b", "c", "b"]
+    # the failed fit has no parameters in either run, so it is not counted as fitted
+    assert first["b"].params == {} and again["b"].params == {} and again["a"].params == {"C_chl": 1.0}
+
+
+def test_cache_of_an_earlier_version(tmp_path):
+    """Earlier versions stored a fit that raised as a row of NaN parameters next to the fitted ones."""
+    path = tmp_path / "GFN_20220618.npz"
+    batch._save_cache(path, ["a", "b"], [fitted(), failed_result("ValueError: out of range")])
+    loaded = batch._load_cache(path)
+    assert loaded["a"].params == {"C_chl": 1.0} and loaded["b"].params == {}
+    assert loaded["b"].message == "ValueError: out of range"
+
+
+@pytest.mark.parametrize("content", [b"", b"PK\x03\x04 not a complete archive"])
+def test_damaged_cache_file_is_fitted_again(tmp_path, monkeypatch, content):
+    (tmp_path / "GFN_20220618.npz").write_bytes(content)
+    calls = []
+    monkeypatch.setattr(batch, "fit_one", lambda args: calls.append(args["sza"]) or fitted())
+    s = Settings(workers=1, progress=False)
+    batch.run_fits(day_tasks(["a", "b"]), s, cache_dir=tmp_path)
+    batch.run_fits(day_tasks(["a", "b"]), s, cache_dir=tmp_path)
+    assert calls == ["a", "b"]
+
+
+def test_interrupted_run_keeps_the_finished_fits(tmp_path, monkeypatch):
+    calls = []
+
+    def fit(args):
+        if args["sza"] == "c" and "c" not in calls:
+            calls.append("c")
+            raise KeyboardInterrupt
+        calls.append(args["sza"])
+        return fitted()
+
+    monkeypatch.setattr(batch, "fit_one", fit)
+    s = Settings(workers=1, progress=False)
+    with pytest.raises(KeyboardInterrupt):
+        batch.run_fits(day_tasks(["a", "b", "c", "d"]), s, cache_dir=tmp_path)
+    batch.run_fits(day_tasks(["a", "b", "c", "d"]), s, cache_dir=tmp_path)
+    # a and b were finished before the interrupt and are not fitted a second time
+    assert calls == ["a", "b", "c", "c", "d"]
+
+
+def test_fit_window_needs_overpasses(l1, tmp_path):
+    with pytest.raises(ValueError, match="needs overpass times"):
+        process(l1, tmp_path / "out", Settings(fit="window", workers=1, progress=False))
+    assert not (tmp_path / "out").exists()
+
+
+def test_overpass_without_a_measurement_near_it(l1, tmp_path):
+    """An overpass in the night pairs with no measurement: nothing is fitted and the run says so."""
+    times = tmp_path / "times.csv"
+    times.write_text("time_utc,platform\n2025-07-11T01:00:00Z,S3A\n")
+    s = Settings(fit="window", workers=1, progress=False, plots=False)
+    with pytest.warns(UserWarning, match="1 overpasses were read, but none"):
+        tables = process(l1, tmp_path / "out", s, times=times, edmax=EXAMPLES / "edmax.csv")
+    m = tables["measurements"]
+    assert not m["threec_fitted"].any() and tables["pairs"].empty and tables["summary"].empty
+    assert set(m.loc[m["l1_ok"], "threec_message"]) <= {"not fitted: outside the matchup windows",
+                                                        "not fitted: sun below the horizon"}
+
+
+def test_settings_are_checked_before_the_fits(l1, tmp_path, monkeypatch):
+    def fail(args):
+        raise AssertionError("a fit ran before the settings were checked")
+
+    monkeypatch.setattr(batch, "fit_one", fail)
+    common = dict(workers=1, progress=False, plots=False)
+    with pytest.raises(ValueError, match="Unknown sensor"):
+        process(l1, tmp_path / "a", Settings(sensors=("S9Z",), **common))
+    with pytest.raises(ValueError, match="Unknown 3C implementation"):
+        process(l1, tmp_path / "b", Settings(threec="4c", **common))
+    with pytest.raises(ValueError, match="min_coverage"):
+        process(l1, tmp_path / "c", Settings(min_coverage=99, **common))
+    with pytest.raises(FileNotFoundError, match="No such file or folder"):
+        process(l1, tmp_path / "d", Settings(**common), products="overpases.txt")
+    assert not any((tmp_path / name).exists() for name in "abcd")
+
+
+def test_tables_of_an_earlier_run_are_removed(l1, tmp_path, monkeypatch):
+    monkeypatch.setattr(batch, "fit_one", lambda args: fitted())
+    s = Settings(workers=1, progress=False, plots=False)
+    process(l1, tmp_path, s, **INPUTS)
+    assert (tmp_path / "insitu_overpass_pairs.csv").is_file() and (tmp_path / "overpass_summary.csv").is_file()
+    process(l1, tmp_path, s, meteo=INPUTS["meteo"], edmax=INPUTS["edmax"])
+    assert not (tmp_path / "insitu_overpass_pairs.csv").exists() and not (tmp_path / "overpass_summary.csv").exists()
+    assert (tmp_path / "insitu_measurements.csv").is_file()
+
+
+def test_run_settings_report(run):
+    out, _ = run
+    settings = json.loads((out / "run_settings.json").read_text(encoding="utf-8"))
+    assert settings["counts"]["overpasses_read"] == 3 and settings["counts"]["fits_from_cache"] in (0, 2)
+    assert set(settings["versions"]) == {"numpy", "scipy", "pandas", "pvlib", "lmfit", "jax", "jaxlib"}
+    assert settings["versions"]["jax"].startswith("0.4")
+    assert settings["read"]["TRS012"] == {"skipped_files": {}, "n_duplicates_dropped": 0,
+                                          "n_invalid_times_dropped": 0, "n_masked_values": 0}
+    assert settings["illumination"]["extend_before"] is True
+
+
+def test_edmax_command(tmp_path, monkeypatch, capsys):
+    """The EdMax table of the command equals the EdMax of a run on the same files, and a run reads it back."""
+    monkeypatch.setattr(batch, "fit_one", lambda args: fitted())
+    s = Settings(workers=1, progress=False, plots=False)
+    daily = process(EXAMPLES / "l1", tmp_path / "a", s)["daily"]
+    # the Lake Geneva day has no measurement within 15 min of solar noon: one day alone gives no EdMax
+    assert list(daily["station"]) == ["GFN", "LXP", "TRS012"]
+    assert list(daily["ed_max_source"]) == ["noon", "", "noon"]
+    file = tmp_path / "tables" / "edmax.csv"
+    assert main(["edmax", str(EXAMPLES / "l1"), "-o", str(file), "--quiet"]) == 0
+    assert "3 dates of 3 stations, 2 with EdMax" in capsys.readouterr().out
+    table = pd.read_csv(file)
+    assert list(table.columns) == ["station", "date_local", "ed_max", "ed_max_source", "n_noon_samples",
+                                   "n_noon_days"]
+    assert list(table["station"]) == list(daily["station"])
+    assert list(table["date_local"]) == [str(d) for d in daily["date_local"]]
+    np.testing.assert_allclose(table["ed_max"], daily["ed_max"], rtol=1e-11, equal_nan=True)
+    assert list(table["n_noon_samples"]) == list(daily["n_noon_samples"]) == [2, 0, 2]
+    again = process(EXAMPLES / "l1", tmp_path / "b", s, edmax=file)["daily"]
+    assert list(again["ed_max_source"]) == ["table", "", "table"]
+    np.testing.assert_allclose(again["ed_max"], daily["ed_max"], rtol=1e-11, equal_nan=True)
+
+
+def test_fixed_edmax_window_setting(l1, tmp_path, monkeypatch):
+    assert Settings().illumination().extend_before is True
+    assert Settings(fixed_edmax_window=True).illumination().extend_before is False
+    monkeypatch.setattr(batch, "fit_one", lambda args: fitted())
+    out = tmp_path / "out"
+    assert main(["process", str(l1), "-o", str(out), "--fixed-edmax-window", "--workers", "1", "--no-plots",
+                 "--quiet"]) == 0
+    run = json.loads((out / "run_settings.json").read_text(encoding="utf-8"))
+    assert run["settings"]["fixed_edmax_window"] is True and run["illumination"]["extend_before"] is False
+
+
+def test_cli_reports_an_input_error_in_one_line(l1, tmp_path, capsys):
+    args = ["process", str(l1), "-o", str(tmp_path / "out"), "--sensors", "S9Z", "--no-plots", "--quiet"]
+    assert main(args) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("wisp-rrs: error: Unknown sensor") and "Traceback" not in err
+    with pytest.raises(ValueError, match="Unknown sensor"):
+        main(["--debug", *args])
+    assert main(["process", str(l1), "-o", str(tmp_path / "out"), "--products", "overpases.txt"]) == 2
+    assert "No such file or folder" in capsys.readouterr().err
+    # --tiles describes a new station and is not accepted on its own
+    with pytest.raises(SystemExit):
+        main(["process", str(l1), "--tiles", "T32TQN"])
+    new_station = ["--station", "ABC", "--lat", "43.1", "--lon", "12.1", "--timezone", "Mars/Base"]
+    assert main(["process", str(l1), *new_station]) == 2
+    assert "Unknown time zone" in capsys.readouterr().err
 
 
 def test_illumination_window_apart_from_matchup_window(l1, tmp_path):

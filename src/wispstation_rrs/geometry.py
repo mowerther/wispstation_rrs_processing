@@ -1,15 +1,15 @@
-"""Sun position for the measurements and the daily solar schedule of the illumination check.
+"""Sun position for the measurements and the daily solar schedule of the illumination criterion.
 
 Sun position: :func:`solar_angles` uses ``pvlib.solarposition.get_solarposition`` (NREL SPA,
 ``method="nrel_numpy"``). The solar zenith angle ``sza`` is pvlib's ``apparent_zenith``, the
 zenith corrected for atmospheric refraction, computed with sea-level pressure (101325 Pa) and
 15 degC. It agrees with the solar zenith angles of the paper processing within 0.006 degrees,
-closer than the true zenith. ``sza_true`` is pvlib's
-``zenith`` and ``saa`` is pvlib's ``azimuth`` (degrees clockwise from north).
+closer than the true zenith. ``sza_true`` is pvlib's ``zenith`` and ``saa`` is pvlib's
+``azimuth`` (degrees clockwise from north).
 
 Solar schedule: :func:`solar_schedule` reproduces the sunrise, solar noon and sunset times that
-the illumination criterion of the paper processing used: the NOAA equations (as in astral 1.x), sunrise and sunset for a solar zenith of 90.833 degrees, times in
-UTC truncated to whole seconds.
+the illumination criterion of the paper processing used: the NOAA equations (as in astral 1.x),
+sunrise and sunset for a solar zenith of 90.833 degrees, times in UTC truncated to whole seconds.
 """
 from __future__ import annotations
 
@@ -232,7 +232,8 @@ def solar_schedule(day, lat: float, lon: float) -> dict:
     return out
 
 
-def _seconds_of_day(ts) -> int:
+def seconds_of_day(ts) -> int:
+    """Whole seconds after midnight of a clock time (fractions of a second are dropped)."""
     return ts.hour * 3600 + ts.minute * 60 + ts.second
 
 
@@ -254,8 +255,8 @@ def solar_schedule_table(dates, lat: float, lon: float, timezone: str) -> pd.Dat
             row[f"{key}_utc"] = utc
             row[f"{key}_local"] = utc.tz_convert(timezone).tz_localize(None) if value is not None else pd.NaT
         if sched["sunrise"] is not None and sched["sunset"] is not None:
-            row["sunrise_sec"] = _seconds_of_day(row["sunrise_local"])
-            row["sunset_sec"] = _seconds_of_day(row["sunset_local"])
+            row["sunrise_sec"] = seconds_of_day(row["sunrise_local"])
+            row["sunset_sec"] = seconds_of_day(row["sunset_local"])
             row["day_length_s"] = row["sunset_sec"] - row["sunrise_sec"]
         else:
             row["sunrise_sec"] = row["sunset_sec"] = row["day_length_s"] = np.nan

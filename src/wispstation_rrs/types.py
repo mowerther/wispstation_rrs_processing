@@ -7,6 +7,17 @@ import numpy as np
 import pandas as pd
 
 
+def nearest_band(wavelength, target_wl: float, tol: float) -> tuple[int | None, float | None]:
+    """Index and value of the band nearest ``target_wl``, or (None, None) if it is further than ``tol``."""
+    wl = np.asarray(wavelength, dtype=float).ravel()
+    if wl.size == 0 or not np.isfinite(wl).any():
+        return None, None
+    i = int(np.nanargmin(np.abs(wl - float(target_wl))))
+    if not np.isfinite(wl[i]) or abs(wl[i] - float(target_wl)) > float(tol):
+        return None, None
+    return i, float(wl[i])
+
+
 @dataclass
 class Spectra:
     """Radiometry of one station, one row per measurement time.

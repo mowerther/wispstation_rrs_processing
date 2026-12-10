@@ -1,8 +1,8 @@
 """Reader for the WISPcloud L1 spectral NetCDF files (``WISPstationNNN_YYYYMMDD_L1_SPEC.nc``).
 
-The values are read as in the paper processing: no
-scaling, Ed from ``downirr``, Ls from ``downrad`` and Lu from ``uprad``, NaN where the file has
-no value. The per-measurement ``*_qc`` flags (bit flags, 0 = no problem) give the quality columns.
+The values are read as in the paper processing: no scaling, Ed from ``downirr``, Ls from
+``downrad`` and Lu from ``uprad``, NaN where the file has no value. The ``*_qc`` flags of each
+measurement (bit flags, 0 = no problem) give the quality columns.
 """
 from __future__ import annotations
 

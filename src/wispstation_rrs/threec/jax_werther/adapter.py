@@ -44,6 +44,7 @@ class JaxWertherModel:
 
     def fit(self, wavelength, ed, ls, lu, sza, vza=None, raa=None, rh=None, pressure=None,
             water_temp=None) -> ThreeCResult:
+        """Fit one measurement: spectra on ``wavelength``, angles in degrees, ``rh`` in %, ``pressure`` in hPa."""
         ed_i, ls_i, lu_i = to_model_grid(wavelength, WL, ed, ls, lu)
         params = self.init_params.copy()
         for pname, value in (("theta_sun", sza), ("theta_view", vza), ("rh", rh),

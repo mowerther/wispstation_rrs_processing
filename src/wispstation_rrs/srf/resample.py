@@ -9,13 +9,16 @@ trapezoid weights. The band value of one spectrum is
 over the finite Rrs samples. For an SRF on the measured grid (MSI at 1 nm), the union grid is the
 measured grid, and B1-B7 and B8A equal the convolution of the paper processing. B8 extends beyond
 900 nm and is normalised over its part within the spectrum. For narrow bands on finer grids
-(OLCI), the union grid keeps the form of the SRF. The coverage of a band is the SRF area over the measured range of the
-spectrum (intervals between neighbouring finite samples) divided by the SRF area over its full
-support. Bands with a coverage below ``min_coverage`` are NaN.
+(OLCI), the union grid keeps the form of the SRF.
 
-SRF tables live in ``data/`` as ``<family>_<sensor>.csv``, e.g. ``msi_s2a.csv`` or ``olci_s3b.csv``.
-A table is either wide (``wavelength_nm`` plus one column per band) or long (``band``,
-``wavelength_nm``, ``response``). Band tables (``<family>_bands.csv``) hold the band centres.
+The coverage of a band is the SRF area over the measured range of the spectrum (intervals between
+neighbouring finite samples) divided by the SRF area over its full support. Bands with a coverage
+below ``min_coverage`` are NaN.
+
+SRF tables live in ``data/`` as ``<family>_<sensor>.csv``, for example ``msi_s2a.csv`` or
+``olci_s3b.csv``. A table is either wide (``wavelength_nm`` plus one column per band) or long
+(``band``, ``wavelength_nm``, ``response``). Band tables (``<family>_bands.csv``) hold the band
+centres.
 """
 from __future__ import annotations
 

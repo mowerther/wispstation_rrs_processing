@@ -4,18 +4,20 @@ The criterion follows the percentile and MAPE filter of the paper processing:
 
 * Ed is taken at the band nearest 560 nm (within 5 nm).
 * EdMax of a date is the 90th percentile of the Ed values measured within 15 min of solar noon
-  on all dates within plus or minus 15 days (the noon samples are pooled). An EdMax table
-  (:func:`read_edmax_csv`) replaces the pooled value for its dates, for example when only part of
-  the archive is at hand.
+  on all dates within plus or minus 15 days (the noon samples are pooled). A date with fewer than
+  15 days of data after it reaches further back by the missing days, so the newest date of a
+  series pools itself and the 30 days before (``extend_before``, see :func:`edmax_by_date`). An
+  EdMax table (:func:`read_edmax_csv`) replaces the pooled value for its dates, for example when
+  only part of the archive is at hand.
 * The modelled Ed of a measurement is ``EdMax * sin(pi * t / L) ** 1.8``, with ``t`` the time
   after sunrise minus an 8 min shift and ``L`` the length of the day (sunrise to sunset), zero
   outside the day.
 * The MAPE over the measurements within 15 min of an overpass decides: the overpass is retained
   when the MAPE is at most 20 % and at least one measurement lies in the window.
 
-Times are handled as in the paper processing: local clock times of the station time zone, the solar
-schedule of :func:`wispstation_rrs.geometry.solar_schedule` and whole seconds after midnight for
-the model. All parameters are in :class:`IlluminationSettings`.
+Times are handled as in the paper processing: local clock times of the station time zone, the
+solar schedule of :func:`wispstation_rrs.geometry.solar_schedule` and whole seconds after midnight
+for the model. All parameters are in :class:`IlluminationSettings`.
 """
 from __future__ import annotations
 
@@ -26,13 +28,18 @@ import numpy as np
 import pandas as pd
 from scipy.interpolate import interp1d
 
-from ..geometry import solar_schedule_table
-from ..stations import get_station
+from ..geometry import seconds_of_day, solar_schedule_table
+from ..stations import get_station, station_of
+from ..types import nearest_band
 
 
 @dataclass
 class IlluminationSettings:
-    """Parameters of the illumination check (defaults: the paper settings)."""
+    """Parameters of the illumination criterion (defaults: the paper settings).
+
+    ``extend_before`` is the one default that departs from the paper processing: with False, EdMax
+    is pooled over ``window_days`` each side of every date.
+    """
 
     target_wl: float = 560.0
     wl_tol: float = 5.0
@@ -44,6 +51,7 @@ class IlluminationSettings:
     exponent: float = 1.8
     mape_threshold: float = 20.0
     min_points: int = 1
+    extend_before: bool = True
 
 
 def _settings(settings: IlluminationSettings | None, overrides: dict) -> IlluminationSettings:
@@ -51,34 +59,33 @@ def _settings(settings: IlluminationSettings | None, overrides: dict) -> Illumin
     return IlluminationSettings(**{**asdict(s), **overrides}) if overrides else s
 
 
-def _station(spectra, station=None):
-    if station is not None:
-        return get_station(station)
-    st = spectra.attrs.get("station_info") if getattr(spectra, "attrs", None) else None
-    return st if st is not None else get_station(spectra.station)
+# kept under its earlier name
+pick_wavelength_index = nearest_band
 
 
-def pick_wavelength_index(wavelength, target_wl: float, tol: float) -> tuple[int | None, float | None]:
-    """Index and value of the band nearest ``target_wl``, or (None, None) if it is further than ``tol``."""
-    wl = np.asarray(wavelength, dtype=float).ravel()
-    if wl.size == 0:
-        return None, None
-    i = int(np.nanargmin(np.abs(wl - float(target_wl))))
-    if not np.isfinite(wl[i]) or abs(wl[i] - float(target_wl)) > float(tol):
-        return None, None
-    return i, float(wl[i])
+def calculate_mape(measured, modelled) -> float | None:
+    """Mean absolute percentage error of ``measured`` against ``modelled``, in percent.
 
-
-def calculate_mape(measured, modeled):
+    Pairs with a value that is not finite, or with a modelled value of zero, are left out. Returns
+    None when the shapes differ or no pair is left.
+    """
     measured = np.asarray(measured, dtype=float)
-    modeled = np.asarray(modeled, dtype=float)
-    if measured.shape != modeled.shape or measured.size == 0: return None
-    m = np.isfinite(measured) & np.isfinite(modeled) & (modeled != 0)
-    if not np.any(m): return None
-    return float(np.mean(np.abs((measured[m] - modeled[m]) / modeled[m])) * 100.0)
+    modelled = np.asarray(modelled, dtype=float)
+    if measured.shape != modelled.shape or measured.size == 0:
+        return None
+    m = np.isfinite(measured) & np.isfinite(modelled) & (modelled != 0)
+    if not np.any(m):
+        return None
+    return float(np.mean(np.abs((measured[m] - modelled[m]) / modelled[m])) * 100.0)
 
 
-def build_sin_curve(day_length_sec, ed_max, shift_minutes, exponent):
+def build_sin_curve(day_length_sec, ed_max, shift_minutes, exponent) -> tuple[np.ndarray, np.ndarray]:
+    """Clear sky sine model of one day: (seconds after sunrise, modelled Ed), one sample per second.
+
+    The model is ``ed_max * sin(pi * t / day_length_sec) ** exponent`` for ``t`` from 0 to the
+    length of the day, and the returned times are ``t`` plus the shift of ``shift_minutes``. Both
+    arrays are empty without a finite ``ed_max`` or with a day of no length.
+    """
     if ed_max is None or not np.isfinite(ed_max) or day_length_sec <= 0:
         return np.array([], dtype=float), np.array([], dtype=float)
     t = np.arange(0, int(day_length_sec), dtype=float)
@@ -86,10 +93,6 @@ def build_sin_curve(day_length_sec, ed_max, shift_minutes, exponent):
     arg = np.clip(t, 0, day_length_sec) / float(day_length_sec)
     ed = float(ed_max) * (np.sin(np.pi * arg) ** float(exponent))
     return t + shift, ed
-
-
-def day_seconds(ts) -> int:
-    return ts.hour * 3600 + ts.minute * 60 + ts.second
 
 
 def ed_series(spectra, settings: IlluminationSettings | None = None, station=None) -> tuple[pd.DataFrame, float | None]:
@@ -100,8 +103,8 @@ def ed_series(spectra, settings: IlluminationSettings | None = None, station=Non
     duplicate times. Times are truncated to microseconds as in the paper processing.
     """
     s = settings or IlluminationSettings()
-    st = _station(spectra, station)
-    i, wl = pick_wavelength_index(spectra.wavelength, s.target_wl, s.wl_tol)
+    st = station_of(spectra, station)
+    i, wl = nearest_band(spectra.wavelength, s.target_wl, s.wl_tol)
     cols = ["time_utc", "time_local", "date_local", "ed"]
     if i is None:
         return pd.DataFrame(columns=cols), None
@@ -118,7 +121,10 @@ def ed_series(spectra, settings: IlluminationSettings | None = None, station=Non
 
 
 def schedule(dates, station) -> pd.DataFrame:
-    """Solar schedule of the station for local dates (see :func:`~wispstation_rrs.geometry.solar_schedule_table`)."""
+    """Solar schedule of the station for local dates.
+
+    See :func:`~wispstation_rrs.geometry.solar_schedule_table` for the columns.
+    """
     st = get_station(station)
     return solar_schedule_table(dates, st.lat, st.lon, st.timezone)
 
@@ -176,7 +182,12 @@ def _edmax_table(table, station_code=None) -> pd.DataFrame:
 
 def edmax_by_date(ed_df: pd.DataFrame, station, dates=None, settings: IlluminationSettings | None = None,
                   table=None) -> pd.DataFrame:
-    """EdMax per local date: the percentile of the noon samples pooled over plus or minus ``window_days``.
+    """EdMax per local date: the percentile of the noon samples pooled over the dates around it.
+
+    The pool of a date spans ``window_days`` before and after it. With ``extend_before`` (the
+    default), a date with fewer than ``window_days`` days of data after it reaches further back
+    by the number of missing days: the last date of ``ed_df`` pools itself and the
+    ``2 * window_days`` days before. Dates without noon samples contribute nothing.
 
     ``dates`` default to the dates of ``ed_df``. ``table`` (see :func:`read_edmax_csv`) gives EdMax
     for its dates instead. Returns ``date_local``, ``ed_max`` (NaN without noon samples),
@@ -192,10 +203,16 @@ def edmax_by_date(ed_df: pd.DataFrame, station, dates=None, settings: Illuminati
     if table is not None:
         tab = _edmax_table(table, get_station(station).code)
         given = dict(zip(tab["date_local"], tab["ed_max"].astype(float)))
+    window = int(s.window_days)
+    last_day = pd.Timestamp(ed_df["date_local"].max()).date() if not ed_df.empty else None
     rows = []
     for day in sorted({pd.Timestamp(d).date() for d in dates}):
+        before = window
+        if s.extend_before and last_day is not None:
+            days_after = max(0, (last_day - day).days)
+            before += max(0, window - days_after)
         vals = []
-        for k in range(-int(s.window_days), int(s.window_days) + 1):
+        for k in range(-before, window + 1):
             a = by_day.get(day + timedelta(days=k))
             if a is not None and len(a):
                 vals.append(a)
@@ -236,15 +253,15 @@ def modelled_ed(ed_df: pd.DataFrame, station, settings: IlluminationSettings | N
         row = sch.loc[day]
         if pd.isna(row["sunrise_local"]) or pd.isna(row["sunset_local"]):
             continue
-        t_sunrise_sec = day_seconds(row["sunrise_local"])
-        t_sunset_sec = day_seconds(row["sunset_local"])
+        t_sunrise_sec = seconds_of_day(row["sunrise_local"])
+        t_sunset_sec = seconds_of_day(row["sunset_local"])
         day_len = t_sunset_sec - t_sunrise_sec
         out.loc[idx, "sunrise_local"] = row["sunrise_local"]
         out.loc[idx, "sunset_local"] = row["sunset_local"]
         out.loc[idx, "day_length_s"] = day_len
         if day_len <= 0:
             continue
-        sec = out.loc[idx, "time_local"].map(day_seconds).to_numpy(dtype=float)
+        sec = out.loc[idx, "time_local"].map(seconds_of_day).to_numpy(dtype=float)
         out.loc[idx, "t_since_sunrise_s"] = sec - t_sunrise_sec
         ed_max = em.get(day, np.nan)
         ed_max = None if pd.isna(ed_max) else float(ed_max)
@@ -291,7 +308,8 @@ def daily_metrics(model_df: pd.DataFrame, edmax: pd.DataFrame | None = None) -> 
             "sunrise_local": g["sunrise_local"].iloc[0],
             "sunset_local": g["sunset_local"].iloc[0],
         })
-    out = pd.DataFrame(rows, columns=["date_local", "ed_max", "mape_day", "n_points_day", "sunrise_local", "sunset_local"])
+    cols = ["date_local", "ed_max", "mape_day", "n_points_day", "sunrise_local", "sunset_local"]
+    out = pd.DataFrame(rows, columns=cols)
     if edmax is not None and len(out):
         info = edmax.set_index("date_local")
         out.insert(2, "ed_max_source", out["date_local"].map(info["ed_max_source"]).fillna(""))
@@ -386,7 +404,7 @@ def mape_centred(model_df: pd.DataFrame, settings: IlluminationSettings | None =
 
 def check_overpasses(spectra, overpass_times, settings: IlluminationSettings | None = None, station=None,
                      edmax_table=None, **overrides) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Run the check for overpass times; returns (one row per overpass, daily metrics).
+    """Apply the criterion to overpass times; returns (one row per overpass, daily metrics).
 
     ``overpass_times`` are timestamps, :class:`~wispstation_rrs.overpass.Overpass` objects or an
     overpass table with ``time_utc``. ``edmax_table`` gives EdMax for its dates (see
@@ -394,7 +412,7 @@ def check_overpasses(spectra, overpass_times, settings: IlluminationSettings | N
     ``mape_threshold=25``. The station is that of ``spectra`` unless ``station`` is given.
     """
     s = _settings(settings, overrides)
-    st = _station(spectra, station)
+    st = station_of(spectra, station)
     ed_df, actual_wl = ed_series(spectra, s, st)
     edmax = edmax_by_date(ed_df, st, settings=s, table=edmax_table)
     model = modelled_ed(ed_df, st, s, edmax=edmax)
@@ -420,9 +438,9 @@ def check_overpasses(spectra, overpass_times, settings: IlluminationSettings | N
 
 def check_measurements(spectra, settings: IlluminationSettings | None = None, station=None,
                        edmax_table=None, **overrides) -> pd.DataFrame:
-    """Run the check for every measurement with the window centred on it (no overpasses needed)."""
+    """Apply the criterion to every measurement with the window centred on it (no overpasses needed)."""
     s = _settings(settings, overrides)
-    st = _station(spectra, station)
+    st = station_of(spectra, station)
     ed_df, actual_wl = ed_series(spectra, s, st)
     edmax = edmax_by_date(ed_df, st, settings=s, table=edmax_table)
     out = mape_centred(modelled_ed(ed_df, st, s, edmax=edmax), s)

@@ -45,12 +45,13 @@ def l1_flags(spectra, wl_min: float = 350.0, wl_max: float = 900.0, sza_max: flo
     else:
         if sza is None:
             from ..geometry import solar_angles
-            from ..stations import get_station
-            st = spectra.attrs.get("station_info") if spectra.attrs else None
-            st = st if st is not None else get_station(spectra.station)
+            from ..stations import station_of
+
+            st = station_of(spectra)
             sza = solar_angles(meta["time_utc"], st.lat, st.lon)["sza"].to_numpy()
         sza = np.asarray(sza, dtype=float)
         with np.errstate(invalid="ignore"):
             out["sza_ok"] = np.isfinite(sza) & (sza <= float(sza_max))
-    out["l1_ok"] = out["qual_ok"] & out["spectra_finite"] & out["spectra_positive"] & ~out["duplicate_time"] & out["sza_ok"]
+    out["l1_ok"] = (out["qual_ok"] & out["spectra_finite"] & out["spectra_positive"] & ~out["duplicate_time"]
+                    & out["sza_ok"])
     return out

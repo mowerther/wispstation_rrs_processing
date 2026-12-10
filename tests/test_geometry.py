@@ -1,4 +1,4 @@
-"""Tests of the sun position and of the solar schedule of the illumination check."""
+"""Tests of the sun position and of the solar schedule of the illumination criterion."""
 from datetime import date
 from pathlib import Path
 
@@ -37,7 +37,8 @@ def test_schedule_as_paper_tables():
     assert gfn["sunrise_local"] == pd.Timestamp("2022-06-18 05:28:12")
     assert gfn["sunset_local"] == pd.Timestamp("2022-06-18 21:24:55")
     assert gfn["day_length_s"] == gfn["sunset_sec"] - gfn["sunrise_sec"]
-    trs = solar_schedule_table([date(2025, 7, 10)], STATIONS["TRS012"].lat, STATIONS["TRS012"].lon, "Europe/Rome").iloc[0]
+    trs = STATIONS["TRS012"]
+    trs = solar_schedule_table([date(2025, 7, 10)], trs.lat, trs.lon, "Europe/Rome").iloc[0]
     assert trs["sunrise_local"] == pd.Timestamp("2025-07-10 05:42:05")
     assert trs["sunset_local"] == pd.Timestamp("2025-07-10 20:51:50")
     noon = trs["noon_utc"]

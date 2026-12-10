@@ -1,4 +1,4 @@
-"""Tests of the L1 flags, QWIP and the illumination check."""
+"""Tests of the L1 flags, QWIP and the illumination criterion."""
 from datetime import date
 from pathlib import Path
 
@@ -9,7 +9,7 @@ import pytest
 from wispstation_rrs.io import read_l1_folder
 from wispstation_rrs.overpass import read_products, unique_overpasses
 from wispstation_rrs.qc import check_measurements, check_overpasses, l1_flags, qwip, read_edmax_csv
-from wispstation_rrs.qc.illumination import build_sin_curve, edmax_by_date, ed_series
+from wispstation_rrs.qc.illumination import IlluminationSettings, build_sin_curve, edmax_by_date, ed_series
 from wispstation_rrs.stations import STATIONS
 from wispstation_rrs.types import Spectra
 
@@ -132,10 +132,29 @@ def test_edmax_pool():
     # 2022-06-11 pools 06-01, 06-11 and 06-21: 90th percentile of 1, 2, 3
     assert em.loc[days[1], "ed_max"] == pytest.approx(np.percentile([1.0, 2.0, 3.0], 90))
     assert em.loc[days[1], "n_noon_days"] == 3
-    assert em.loc[days[3], "ed_max"] == 4.0 and em.loc[days[3], "n_noon_samples"] == 1
-    em = edmax_by_date(ed_df, "GFN", table=pd.DataFrame({"date_local": [days[3]], "ed_max": [9.0]})).set_index("date_local")
+    # 2022-07-11 is the last date: no days after it, so it pools the 30 days before (06-11, 06-21) and itself
+    assert em.loc[days[3], "ed_max"] == pytest.approx(np.percentile([2.0, 3.0, 4.0], 90))
+    assert em.loc[days[3], "n_noon_samples"] == 3 and em.loc[days[3], "n_noon_days"] == 3
+    table = pd.DataFrame({"date_local": [days[3]], "ed_max": [9.0]})
+    em = edmax_by_date(ed_df, "GFN", table=table).set_index("date_local")
     assert em.loc[days[3], "ed_max"] == 9.0 and em.loc[days[3], "ed_max_source"] == "table"
     assert em.loc[days[0], "ed_max_source"] == "noon"
+
+
+def test_edmax_pool_reaches_back_by_the_missing_days():
+    days = [date(2022, 6, 1) + pd.Timedelta(days=k) for k in (0, 22, 30)]
+    ed_df, _ = ed_series(_synthetic(days, [1.0, 2.0, 3.0]))
+    # 06-23 has 8 days of data after it: the pool reaches 15 + 7 = 22 days back and takes in 06-01
+    em = edmax_by_date(ed_df, "GFN").set_index("date_local")
+    assert em.loc[days[1], "ed_max"] == pytest.approx(np.percentile([1.0, 2.0, 3.0], 90))
+    assert em.loc[days[1], "n_noon_days"] == 3
+    # the first date keeps 15 days each side
+    assert em.loc[days[0], "ed_max"] == 1.0 and em.loc[days[0], "n_noon_days"] == 1
+    # the window of the paper processing: 15 days each side of every date
+    fixed = edmax_by_date(ed_df, "GFN", settings=IlluminationSettings(extend_before=False)).set_index("date_local")
+    assert fixed.loc[days[1], "ed_max"] == pytest.approx(np.percentile([2.0, 3.0], 90))
+    assert fixed.loc[days[2], "ed_max"] == pytest.approx(np.percentile([2.0, 3.0], 90))
+    assert fixed.loc[days[2], "n_noon_samples"] == 2
 
 
 def test_sine_model_and_centred_window():

@@ -60,10 +60,11 @@ _ALIASES = {
 }
 
 # File name patterns: Datalakes files of both spellings and WISPcloud spectral files.
+_WISPCLOUD_RE = re.compile(r"^(WISPstation\d{3})_(\d{8})_L1_SPEC", re.IGNORECASE)
 _PATTERNS = [
     (re.compile(r"^L1B_Lake_Greifen_Sp(?:ectral|rectral)_(\d{8})_(\d{6})", re.IGNORECASE), "GFN", DATALAKES),
     (re.compile(r"^L1_Lexplore_Sp(?:ectral|rectral)_(\d{8})_(\d{6})", re.IGNORECASE), "LXP", DATALAKES),
-    (re.compile(r"^(WISPstation\d{3})_(\d{8})_L1_SPEC", re.IGNORECASE), None, WISPCLOUD),
+    (_WISPCLOUD_RE, None, WISPCLOUD),
 ]
 
 
@@ -79,6 +80,38 @@ def get_station(station) -> Station:
     return STATIONS[key]
 
 
+def station_of(spectra, station=None, missing_ok: bool = False) -> Station | None:
+    """The :class:`Station` of a :class:`~wispstation_rrs.types.Spectra`.
+
+    ``station`` (a Station, a built-in code or an alias) takes precedence. Otherwise the station
+    is the one the reader stored in ``spectra.attrs["station_info"]``, or the built-in station of
+    ``spectra.station``. An unknown code raises KeyError, or gives None with ``missing_ok``.
+    """
+    if station is not None:
+        return get_station(station)
+    attrs = getattr(spectra, "attrs", None) or {}
+    info = attrs.get("station_info")
+    if info is not None:
+        return info
+    try:
+        return get_station(spectra.station)
+    except KeyError:
+        if missing_ok:
+            return None
+        raise
+
+
+def check_timezone(timezone: str) -> str:
+    """Return ``timezone`` when it is a known time zone name, raise ValueError otherwise."""
+    from zoneinfo import ZoneInfo
+
+    try:
+        ZoneInfo(str(timezone))
+    except (KeyError, ValueError, OSError) as exc:
+        raise ValueError(f"Unknown time zone {timezone!r}. Give a name such as Europe/Zurich or UTC.") from exc
+    return str(timezone)
+
+
 def custom_station(code: str, lat: float, lon: float, altitude_m: float, name: str | None = None,
                    timezone: str = "UTC", file_format: str | None = None,
                    view_zenith_deg: float = 45.0, relative_azimuth_deg: float = 135.0,
@@ -90,7 +123,7 @@ def custom_station(code: str, lat: float, lon: float, altitude_m: float, name: s
     station (for example ``("T32TMT",)``), empty to pair every product.
     """
     tiles = tuple(str(t).upper() if str(t).upper().startswith("T") else "T" + str(t).upper() for t in tiles)
-    return Station(str(code), name or str(code), float(lat), float(lon), float(altitude_m), timezone,
+    return Station(str(code), name or str(code), float(lat), float(lon), float(altitude_m), check_timezone(timezone),
                    view_zenith_deg=float(view_zenith_deg),
                    relative_azimuth_deg=float(relative_azimuth_deg), file_format=file_format, tiles=tiles)
 
@@ -121,7 +154,7 @@ def detect_station(path) -> Station | None:
 
 def wispcloud_station_id(path) -> str | None:
     """The WISPcloud station identifier (for example ``WISPstation012``) in a file name."""
-    m = _PATTERNS[2][0].match(Path(str(path)).name)
+    m = _WISPCLOUD_RE.match(Path(str(path)).name)
     return m.group(1) if m else None
 
 
