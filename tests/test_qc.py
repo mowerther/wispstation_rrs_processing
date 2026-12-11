@@ -55,6 +55,14 @@ def test_l1_flags(spectra):
     assert 0 < g["sza_ok"].sum() < len(sp)
 
 
+def test_qwiptest_reads_local_netcdf():
+    from Flag.tests.QWIPtest import assess_file
+
+    result = assess_file(EXAMPLES / "l1" / "WISPstation012_20250710_L1_SPEC.nc")
+    assert len(result) == 45
+    assert list(result.columns) == ["measurement", "time_utc", "avw_nm", "ndi", "qwip_score", "qwip_ok"]
+
+
 def test_qwip_against_reference_functions():
     ref = pd.read_csv(DATA / "qwip_reference.csv")
     rrs = []

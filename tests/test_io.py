@@ -124,3 +124,15 @@ def test_meteo_defaults(spectra):
     m = meteo_for(sp, table)
     assert m["meteo_source"].iloc[0] == "csv" and m["rh_percent"].iloc[0] == 50.0
     assert m["water_temperature_c"].iloc[0] == 20.0
+
+
+def test_standalone_l1_quality_script():
+    import Flag.tests.check_l1_quality as check_l1_quality
+
+    meta, flags = check_l1_quality.assess_l1_file(
+        L1 / "WISPstation012_20250710_L1_SPEC.nc"
+    )
+    assert len(meta) == 45
+    assert len(flags) == len(meta)
+    assert set(("qual_ok", "spectra_finite", "spectra_positive", "sza_ok", "l1_ok")) <= set(flags.columns)
+    assert flags["l1_ok"].dtype == bool
