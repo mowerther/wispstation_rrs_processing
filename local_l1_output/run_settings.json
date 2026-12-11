@@ -1,0 +1,64 @@
+{
+ "package": "wispstation-rrs",
+ "version": "0.1.0",
+ "settings": {
+  "threec": "jax",
+  "threec_options": {},
+  "window_min": 15.0,
+  "illum_window_min": 15.0,
+  "context_min": 60.0,
+  "rh": 60.0,
+  "water_temp": 20.0,
+  "pressure": null,
+  "meteo_tolerance_min": 90.0,
+  "sensors": null,
+  "min_coverage": 0.99,
+  "qwip_max": 0.2,
+  "mape_max": 20.0,
+  "sza_max": null,
+  "fit": "all",
+  "workers": 2,
+  "resume": true,
+  "plots": true,
+  "progress": true
+ },
+ "illumination": {
+  "target_wl": 560.0,
+  "wl_tol": 5.0,
+  "percentile": 90.0,
+  "window_days": 15,
+  "noon_window_min": 15.0,
+  "overpass_window_min": 15.0,
+  "shift_min": 8.0,
+  "exponent": 1.8,
+  "mape_threshold": 20.0,
+  "min_points": 1
+ },
+ "sensors": [
+  "S2A",
+  "S2B",
+  "S2C",
+  "S3A",
+  "S3B"
+ ],
+ "inputs": {
+  "l1": "[WindowsPath('examples/l1/L1_Lexplore_Sprectral_20250707_060004.nc')]",
+  "products": null,
+  "times": null,
+  "meteo": null,
+  "edmax": null,
+  "station": null
+ },
+ "files": {
+  "LXP": [
+   "L1_Lexplore_Sprectral_20250707_060004.nc"
+  ]
+ },
+ "counts": {
+  "measurements": 39,
+  "fitted": 39,
+  "usable": 2,
+  "overpasses": 0,
+  "matchups_usable": 0
+ }
+}

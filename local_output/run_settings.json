@@ -19,7 +19,7 @@
   "fit": "all",
   "workers": 2,
   "resume": true,
-  "plots": false,
+  "plots": true,
   "progress": true
  },
  "illumination": {
@@ -42,7 +42,7 @@
   "S3B"
  ],
  "inputs": {
-  "l1": "[WindowsPath('examples/l1/L1_Lexplore_Sprectral_20250818_060005.nc')]",
+  "l1": "[WindowsPath('examples/l1/L1_Lexplore_Sprectral_20250515_060005.nc')]",
   "products": null,
   "times": null,
   "meteo": null,
@@ -51,13 +51,13 @@
  },
  "files": {
   "LXP": [
-   "L1_Lexplore_Sprectral_20250818_060005.nc"
+   "L1_Lexplore_Sprectral_20250515_060005.nc"
   ]
  },
  "counts": {
-  "measurements": 40,
-  "fitted": 40,
-  "usable": 34,
+  "measurements": 33,
+  "fitted": 33,
+  "usable": 25,
   "overpasses": 0,
   "matchups_usable": 0
  }

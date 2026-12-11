@@ -1,2 +1,2 @@
 station,date_local,ed_max,ed_max_source,n_noon_samples,mape_day,n_points_day,sunrise_local,sunset_local,actual_wl
-LXP,2025-08-18,1.231187197,noon,2,11.4679815828,40,2025-08-18T06:36:26,2025-08-18T20:37:46,560
+LXP,2025-05-15,1.43329167,noon,1,12.5264362277,33,2025-05-15T05:58:47,2025-05-15T21:00:40,560

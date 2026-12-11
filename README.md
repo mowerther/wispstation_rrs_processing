@@ -160,10 +160,10 @@ if __name__ == "__main__":
 For individual local NetCDF files, `Flag/main/wisp_flag.py` is a command-line wrapper around the same processing:
 
 ```bash
-python Flag/main/wisp_flag.py examples/l1/WISPstation012_20250710_L1_SPEC.nc --out local_output --no-plots
+python Flag/main/wisp_flag.py examples/l1/WISPstation012_20250710_L1_SPEC.nc --out local_output
 ```
 
-It computes QWIP on the 3C-corrected Rrs. Without overpass inputs, illumination MAPE is centred on each measurement; pass `--products` or `--times` to get overpass-window MAPE. The standard measurement, hyperspectral and daily CSV outputs are written to the output folder.
+It computes QWIP on the 3C-corrected Rrs. Without overpass inputs, illumination MAPE is centred on each measurement; pass `--products` or `--times` to get overpass-window MAPE. The standard measurement, hyperspectral and daily CSV outputs are written to the output folder. A heatmap in `plots/` shows 3C Rrs by wavelength and UTC measurement time; white circles mark QWIP failures and black squares mark illumination MAPE failures. `--no-plots` suppresses both this heatmap and the diagnostic plots.
 
 ## Outputs
 
