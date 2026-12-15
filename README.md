@@ -407,6 +407,17 @@ python BonusPlots/ValidRatio.py --input results/insitu_measurements.csv
 By default, this plot is saved to `results/plots/quality_flags_daily.png`. Pass `--output` to
 choose another path.
 
+`BonusPlots/IrrDay.py` processes one L1 NetCDF file with the 3C pipeline and plots measured
+Ed(560) over local time against that day's clear-sky model, including its +/-20% tolerance band:
+
+```bash
+python BonusPlots/IrrDay.py examples/l1/L1B_Lake_Greifen_Sprectral_20220618_040005.nc
+```
+
+By default, the processing tables are written to `results/irradiance_day` and the plot to
+`results/plots/irradiance_day.png`. Use `--station`, `--lat`, and `--lon` for a custom site, and
+`--output` to choose another plot path.
+
 ## Quality criteria
 
 A measurement is usable when it meets every criterion of the table. Each criterion has its own column, and `reason` names the criteria not met.
