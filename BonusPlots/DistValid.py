@@ -61,7 +61,7 @@ def plot_daily_valid_measurements(input_path: Path, output_path: Path) -> Path:
     figure = Figure(figsize=(10, 5))
     axes = figure.subplots()
     for station, group in daily.groupby("station", sort=True):
-        axes.plot(group["date"], group["valid_percent"], marker="o", linewidth=1.5, label=str(station))
+        axes.plot(group["date"], group["valid_percent"], marker="o", linestyle="None", label=str(station))
 
     axes.set_title("Daily percentage of valid measurements")
     axes.set_xlabel("Local date")
