@@ -387,6 +387,26 @@ Each plot explains its lines, points and colours in a legend under the plot.
 | `qwip_<station>.png` | QWIP diagram: the normalised difference index against the AVW, with the polynomial and its limits |
 | `spectra_<station>_<time>_<platform>.png` | The 3C Rrs of the measurements in the matchup window of one overpass, with the criteria each of them does not meet |
 
+The optional script `BonusPlots/DistValid.py` plots the percentage of measurements marked
+`insitu_usable` for each local date, with a separate series for each station:
+
+```bash
+python BonusPlots/DistValid.py --input results/insitu_measurements.csv
+```
+
+By default, the plot is saved to `results/plots/valid_measurements_daily.png`. Pass `--output`
+to choose another path.
+
+`BonusPlots/ValidRatio.py` plots two daily percentages across all stations: measurements whose
+MAPE exceeds its threshold, and measurements whose finite QWIP score exceeds its threshold:
+
+```bash
+python BonusPlots/ValidRatio.py --input results/insitu_measurements.csv
+```
+
+By default, this plot is saved to `results/plots/quality_flags_daily.png`. Pass `--output` to
+choose another path.
+
 ## Quality criteria
 
 A measurement is usable when it meets every criterion of the table. Each criterion has its own column, and `reason` names the criteria not met.
