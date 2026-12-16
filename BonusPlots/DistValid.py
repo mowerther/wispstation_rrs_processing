@@ -54,22 +54,41 @@ def _daily_valid_percentages(measurements: pd.DataFrame) -> pd.DataFrame:
 
 
 def plot_daily_valid_measurements(input_path: Path, output_path: Path) -> Path:
-    """Read the processing measurements table and save the daily validity plot."""
+    """Read the processing measurements table and save a grouped daily bar chart."""
     measurements = pd.read_csv(input_path, low_memory=False)
     daily = _daily_valid_percentages(measurements)
 
-    figure = Figure(figsize=(10, 5))
+    figure = Figure(figsize=(12, 5))
     axes = figure.subplots()
-    for station, group in daily.groupby("station", sort=True):
-        axes.plot(group["date"], group["valid_percent"], marker="o", linestyle="None", label=str(station))
+    dates = pd.DatetimeIndex(sorted(daily["date"].unique()))
+    stations = sorted(daily["station"].unique())
+    bar_width = 0.8 / len(stations)
+    date_positions = range(len(dates))
+    for station_index, station in enumerate(stations):
+        station_data = daily[daily["station"] == station].set_index("date")
+        positions = [
+            date_index - 0.4 + bar_width * (station_index + 0.5)
+            for date_index in date_positions
+        ]
+        values = station_data.reindex(dates)["valid_percent"]
+        axes.bar(positions, values, width=bar_width, label=str(station))
 
     axes.set_title("Daily percentage of valid measurements")
     axes.set_xlabel("Local date")
     axes.set_ylabel("Valid measurements (%)")
+    tick_step = max(1, (len(dates) + 11) // 12)
+    tick_positions = list(range(0, len(dates), tick_step))
+    if tick_positions[-1] != len(dates) - 1:
+        tick_positions.append(len(dates) - 1)
+    axes.set_xticks(tick_positions)
+    axes.set_xticklabels(
+        [dates[position].strftime("%Y-%m-%d") for position in tick_positions],
+        rotation=45,
+        ha="right",
+    )
     axes.set_ylim(0, 100)
     axes.grid(True, linestyle="--", linewidth=0.5, alpha=0.6)
     axes.legend(title="Station")
-    figure.autofmt_xdate()
     figure.tight_layout()
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
